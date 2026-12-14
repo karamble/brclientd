@@ -243,6 +243,9 @@ func Run(ctx context.Context, cfg Config) error {
 	// Auto-archive contacts unheard past the configured threshold.
 	g.Go(func() error { return groupsSweeper(gctx, c, groups, notifs) })
 
+	// Once per identity: seed the last-read marks unread counts start from.
+	g.Go(func() error { return seedLastRead(gctx, c, cfg.DB, cfg.DataDir, cfg.LogFn("UNRD")) })
+
 	// One-shot: a restore-triggered boot leaves a marker; initiate KX
 	// resets with all restored contacts once the server session is up.
 	kxMarker := setup.KXResetMarkerPath(cfg.AppDataDir)

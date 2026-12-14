@@ -27,12 +27,10 @@ import (
 	"github.com/companyzero/bisonrelay/rpc"
 	"github.com/companyzero/bisonrelay/zkidentity"
 	"github.com/decred/slog"
-	"github.com/karamble/brmcp"
 	"github.com/karamble/brmcp/bridge"
 
 	"github.com/karamble/brclientd/internal/certgen"
 	"github.com/karamble/brclientd/internal/identity"
-	"github.com/karamble/brclientd/internal/msig"
 )
 
 // StatusServer serves the mTLS HTTP surface dcrpulse-style dashboards use
@@ -204,6 +202,8 @@ func (s *StatusServer) Run(ctx context.Context) error {
 	mux.HandleFunc("/status", s.handleStatus)
 	mux.HandleFunc("/history/pm", s.handleHistoryPM)
 	mux.HandleFunc("/history/pm/clear", s.handleClearPMHistory)
+	mux.HandleFunc("/unread", s.handleUnread)
+	mux.HandleFunc("/unread/mark-read", s.handleMarkRead)
 	mux.HandleFunc("/msig/history", s.handleMsigHistory)
 	mux.HandleFunc("/contacts", s.handleContacts)
 	mux.HandleFunc("/contacts/rename", s.handleRenameContact)
@@ -411,29 +411,7 @@ func (s *StatusServer) handleHistoryPM(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read pm log: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// Apply active content filters to served history (the dashboard renders it
-	// verbatim). FilterPM gets the conversation uid, so uid-scoped PM rules work.
-	// MCP envelope frames are agent protocol traffic, not chat; they are
-	// hidden unconditionally so no user filter is ever needed for them.
-	c := s.currentClient()
-	filtered := entries[:0]
-	for _, e := range entries {
-		if brmcp.IsEnvelope(e.Message) {
-			continue
-		}
-		// Shared-wallet coordination frames get the same treatment; the
-		// dashboard replays them via /msig/history instead.
-		if msig.IsEnvelope(e.Message) {
-			continue
-		}
-		if c != nil {
-			if ok, _ := c.FilterPM(uid, e.Message); ok {
-				continue
-			}
-		}
-		filtered = append(filtered, e)
-	}
-	entries = historyPage(filtered, pageSize, pageNum)
+	entries = historyPage(visiblePMEntries(s.currentClient(), uid, entries), pageSize, pageNum)
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
 		UID      string                `json:"uid"`
