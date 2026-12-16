@@ -6,6 +6,7 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -24,6 +25,7 @@ import (
 //   POST   /rtdt/sessions/create-instant
 //   POST   /rtdt/sessions/{rv}/invite
 //   POST   /rtdt/sessions/{rv}/accept
+//   POST   /rtdt/sessions/{rv}/decline
 //   POST   /rtdt/sessions/{rv}/join
 //   POST   /rtdt/sessions/{rv}/leave
 //   POST   /rtdt/sessions/{rv}/dissolve
@@ -70,6 +72,8 @@ func (s *StatusServer) handleRTDT(w http.ResponseWriter, r *http.Request) {
 			s.handleRTDTInvite(w, r, rv)
 		case "accept":
 			s.handleRTDTAccept(w, r, rv)
+		case "decline":
+			s.handleRTDTDecline(w, r, rv)
 		case "join":
 			s.handleRTDTJoin(w, r, rv)
 		case "leave":
@@ -377,8 +381,54 @@ func (s *StatusServer) handleRTDTAccept(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "accept: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	s.Invites.Remove(rv.String())
+	s.inviteAnswered(rv.String(), "accepted")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleRTDTDecline turns down a call invitation. Bison Relay tells the
+// inviter, whose client ends a 1:1 call once nobody is left in it.
+func (s *StatusServer) handleRTDTDecline(w http.ResponseWriter, r *http.Request, rv zkidentity.ShortID) {
+	c := s.requireRTDTClient(w, r, http.MethodPost)
+	if c == nil {
+		return
+	}
+	var req struct {
+		Inviter string `json:"inviter"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	var inviter clientintf.UserID
+	if err := inviter.FromString(req.Inviter); err != nil {
+		http.Error(w, "invalid inviter: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := declineGone(c.CancelRTDTSessionInviteByRV(inviter, rv)); err != nil {
+		http.Error(w, "decline: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.inviteAnswered(rv.String(), "declined")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// declineGone treats an invite Bison Relay no longer holds as declined: it was
+// already answered or declined, which is what the caller asked for.
+func declineGone(err error) error {
+	if errors.Is(err, clientdb.ErrNotFound) {
+		return nil
+	}
+	return err
+}
+
+// inviteAnswered drops an answered invite and tells every open dashboard, so a
+// call taken or declined in one tab stops ringing in the others.
+func (s *StatusServer) inviteAnswered(rv, reason string) {
+	s.Invites.Remove(rv)
+	s.Notifs.Publish(NotifEvent{
+		Type:    "rtdt-invite-removed",
+		Payload: map[string]any{"sessRV": rv, "reason": reason},
+	})
 }
 
 func (s *StatusServer) handleRTDTJoin(w http.ResponseWriter, r *http.Request, rv zkidentity.ShortID) {

@@ -5,7 +5,10 @@
 package runtime
 
 import (
+	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/companyzero/bisonrelay/client/clientdb"
 )
@@ -95,5 +98,40 @@ func TestKeysNotArrivedGuardsTheGenerationZeroWindow(t *testing.T) {
 func TestKeysNotArrivedTreatsAMissingSessionAsNotBlocking(t *testing.T) {
 	if keysNotArrived(nil) {
 		t.Error("a missing session blocked the join; it has no generation to judge")
+	}
+}
+
+// Answering or declining in one tab has to reach every other open tab, or
+// those keep ringing for a call that is already settled.
+func TestInviteAnsweredDropsTheInviteAndTellsEveryTab(t *testing.T) {
+	s := &StatusServer{Invites: NewRTDTInviteStore(), Notifs: newNotifBus(nil)}
+	s.Invites.Add(inv("aa", 100))
+	events, unsub := s.Notifs.SubscribeFiltered("rtdt-invite-removed")
+	defer unsub()
+
+	s.inviteAnswered("aa", "declined")
+
+	if got := s.Invites.List(); len(got) != 0 {
+		t.Errorf("a declined invite is still offered: %+v", got)
+	}
+	select {
+	case evt := <-events:
+		if evt.Payload["sessRV"] != "aa" || evt.Payload["reason"] != "declined" {
+			t.Errorf("event payload %+v, want sessRV aa and reason declined", evt.Payload)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no rtdt-invite-removed event reached the other tabs")
+	}
+}
+
+// Declining an invite Bison Relay already dropped (answered or declined
+// elsewhere) is what the user asked for, not a failure; anything else is.
+func TestDeclineGoneOnlyForgivesAMissingInvite(t *testing.T) {
+	if err := declineGone(fmt.Errorf("read: %w", clientdb.ErrNotFound)); err != nil {
+		t.Errorf("a missing invite failed the decline: %v", err)
+	}
+	other := errors.New("send queue full")
+	if err := declineGone(other); !errors.Is(err, other) {
+		t.Errorf("a real failure was swallowed: got %v", err)
 	}
 }
