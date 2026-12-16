@@ -238,7 +238,7 @@ config file).
 
 | Route | Purpose |
 | ----- | ------- |
-| `/rtdt/sessions`, `/rtdt/sessions/...` | realtime (RTDT) sessions: list, create, invite, accept, chat |
+| `/rtdt/sessions`, `/rtdt/sessions/...` | realtime (RTDT) sessions: list, create, invite, accept, decline, chat |
 
 ## MCP client (port 8891)
 
