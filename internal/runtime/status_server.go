@@ -54,6 +54,7 @@ type StatusServer struct {
 	Notifs       *notifBus
 	AudioRouter  *RTDTAudioRouter
 	Invites      *RTDTInviteStore
+	CallCosts    *RTDTCallCosts
 	Reinvites    *gcReinviteTracker
 	Unrepl       *unreplTracker
 	DownloadCaps *downloadCapTracker

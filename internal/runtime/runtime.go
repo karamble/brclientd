@@ -106,6 +106,7 @@ func Run(ctx context.Context, cfg Config) error {
 	notifs := newNotifBus(cfg.LogFn("NOTF"))
 	audioRouter := NewRTDTAudioRouter(cfg.LogFn("RTAU"))
 	rtdtInvites := NewRTDTInviteStore()
+	callCosts := NewRTDTCallCosts()
 	reinvites := newGCReinviteTracker()
 	unrepl := newUnreplTracker()
 	downloadCaps := newDownloadCapTracker()
@@ -144,6 +145,7 @@ func Run(ctx context.Context, cfg Config) error {
 		Notifs:            notifs,
 		AudioRouter:       audioRouter,
 		Invites:           rtdtInvites,
+		CallCosts:         callCosts,
 		Reinvites:         reinvites,
 		Unrepl:            unrepl,
 		DownloadCaps:      downloadCaps,
@@ -214,6 +216,7 @@ func Run(ctx context.Context, cfg Config) error {
 		Notifs:          notifs,
 		AudioRouter:     audioRouter,
 		Invites:         rtdtInvites,
+		CallCosts:       callCosts,
 		Reinvites:       reinvites,
 		Unrepl:          unrepl,
 		DownloadCaps:    downloadCaps,

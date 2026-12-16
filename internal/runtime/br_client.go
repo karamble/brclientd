@@ -77,6 +77,7 @@ type BRClientCfg struct {
 	Notifs       *notifBus
 	AudioRouter  *RTDTAudioRouter
 	Invites      *RTDTInviteStore
+	CallCosts    *RTDTCallCosts
 	Reinvites    *gcReinviteTracker
 	Unrepl       *unreplTracker
 	DownloadCaps *downloadCapTracker
@@ -1100,12 +1101,24 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 			})
 		}))
 		ntfns.Register(client.OnRTDTLiveSessionJoined(func(sessRV zkidentity.ShortID) {
+			if p, ok := cfg.Tracker.ServerPolicySnapshot(); ok && brc != nil {
+				if sess, err := brc.GetRTDTSession(&sessRV); err == nil {
+					cfg.CallCosts.charge(notifs, sessRV.String(), "join",
+						rtdtJoinCost(p, sess.Metadata.Size, sess.PublisherKey != nil))
+				}
+			}
 			notifs.Publish(NotifEvent{
 				Type:    "rtdt-live-joined",
 				Payload: map[string]any{"sessRV": sessRV.String()},
 			})
 		}))
 		ntfns.Register(client.OnRTDTRefreshedSessionAllowance(func(sessRV zkidentity.ShortID, addAllowance uint64) {
+			if p, ok := cfg.Tracker.ServerPolicySnapshot(); ok && brc != nil {
+				if sess, err := brc.GetRTDTSession(&sessRV); err == nil {
+					cfg.CallCosts.charge(notifs, sessRV.String(), "refresh",
+						rtdtRefreshCost(p, sess.Metadata.Size, addAllowance))
+				}
+			}
 			notifs.Publish(NotifEvent{
 				Type: "rtdt-allowance-refreshed",
 				Payload: map[string]any{
@@ -1174,6 +1187,7 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 			})
 		}))
 		ntfns.Register(client.OnRTDTKickedFromLiveSession(func(sessRV zkidentity.ShortID, peerID rpc.RTDTPeerID, banDuration time.Duration) {
+			cfg.CallCosts.End(sessRV.String())
 			notifs.Publish(NotifEvent{
 				Type: "rtdt-kicked",
 				Payload: map[string]any{
@@ -1185,6 +1199,7 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 		}))
 		ntfns.Register(client.OnRTDTSessionDissolved(func(ru *client.RemoteUser, sessRV zkidentity.ShortID, peerID rpc.RTDTPeerID) {
 			cfg.Invites.Remove(sessRV.String())
+			cfg.CallCosts.End(sessRV.String())
 			notifs.Publish(NotifEvent{
 				Type: "rtdt-dissolved",
 				Payload: map[string]any{
@@ -1196,6 +1211,7 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 			})
 		}))
 		ntfns.Register(client.OnRTDTRemovedFromSession(func(ru *client.RemoteUser, sessRV zkidentity.ShortID, reason string) {
+			cfg.CallCosts.End(sessRV.String())
 			notifs.Publish(NotifEvent{
 				Type: "rtdt-removed",
 				Payload: map[string]any{

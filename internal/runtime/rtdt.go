@@ -181,6 +181,7 @@ type rtdtSessionSummary struct {
 	Members     []rtdtMemberSummary    `json:"members"`
 	Publishers  []rtdtPublisherSummary `json:"publishers"`
 	LivePeers   []rtdtLivePeerSummary  `json:"live_peers,omitempty"`
+	PaidMAtoms  int64                  `json:"paid_matoms"`
 }
 
 type rtdtMemberSummary struct {
@@ -202,7 +203,7 @@ type rtdtLivePeerSummary struct {
 	HasSound       bool   `json:"has_sound"`
 }
 
-func summarizeSession(c *client.Client, sess *clientdb.RTDTSession) rtdtSessionSummary {
+func (s *StatusServer) summarizeSession(c *client.Client, sess *clientdb.RTDTSession) rtdtSessionSummary {
 	live := c.GetLiveRTSession(&sess.Metadata.RV)
 	out := rtdtSessionSummary{
 		RV:          sess.Metadata.RV.String(),
@@ -215,6 +216,7 @@ func summarizeSession(c *client.Client, sess *clientdb.RTDTSession) rtdtSessionS
 		Live:        live != nil,
 		Members:     make([]rtdtMemberSummary, 0, len(sess.Members)),
 		Publishers:  make([]rtdtPublisherSummary, 0, len(sess.Metadata.Publishers)),
+		PaidMAtoms:  s.CallCosts.Total(sess.Metadata.RV.String()),
 	}
 	for _, m := range sess.Members {
 		out.Members = append(out.Members, rtdtMemberSummary{
@@ -258,7 +260,7 @@ func (s *StatusServer) handleRTDTList(w http.ResponseWriter, r *http.Request) {
 		if err != nil || sess == nil {
 			continue
 		}
-		out = append(out, summarizeSession(c, sess))
+		out = append(out, s.summarizeSession(c, sess))
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
@@ -289,7 +291,7 @@ func (s *StatusServer) handleRTDTCreate(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(summarizeSession(c, sess))
+	_ = json.NewEncoder(w).Encode(s.summarizeSession(c, sess))
 }
 
 func (s *StatusServer) handleRTDTCreateInstant(w http.ResponseWriter, r *http.Request) {
@@ -322,8 +324,9 @@ func (s *StatusServer) handleRTDTCreateInstant(w http.ResponseWriter, r *http.Re
 		http.Error(w, "create instant session: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.chargeInstantCall(sess.Metadata.RV.String(), sess.Metadata.Size, len(users))
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(summarizeSession(c, sess))
+	_ = json.NewEncoder(w).Encode(s.summarizeSession(c, sess))
 }
 
 func (s *StatusServer) handleRTDTInvite(w http.ResponseWriter, r *http.Request, rv zkidentity.ShortID) {
@@ -355,6 +358,10 @@ func (s *StatusServer) handleRTDTInvite(w http.ResponseWriter, r *http.Request, 
 	if err := c.InviteToRTDTSession(rv, req.AsPublisher, users...); err != nil {
 		http.Error(w, "invite: "+err.Error(), http.StatusInternalServerError)
 		return
+	}
+	// A room's invites are a cost of the room, not of a call in it.
+	if sess, err := c.GetRTDTSession(&rv); err == nil && sess.Metadata.IsInstant {
+		s.chargeInvite(rv.String(), len(users))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -473,6 +480,7 @@ func (s *StatusServer) handleRTDTLeave(w http.ResponseWriter, r *http.Request, r
 		http.Error(w, "leave: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.CallCosts.End(rv.String())
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -485,6 +493,7 @@ func (s *StatusServer) handleRTDTDissolve(w http.ResponseWriter, r *http.Request
 		http.Error(w, "dissolve: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.CallCosts.End(rv.String())
 	w.WriteHeader(http.StatusNoContent)
 }
 
