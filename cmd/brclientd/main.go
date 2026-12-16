@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	flags "github.com/jessevdk/go-flags"
 
@@ -145,6 +146,14 @@ func ensureCerts(cfg *config.Config) (certgen.Triplet, error) {
 		if err := certs.Generate(certHosts(cfg)); err != nil {
 			return certs, fmt.Errorf("generate certs: %w", err)
 		}
+		return certs, nil
+	}
+	renewed, err := certs.Renew(certHosts(cfg), time.Now())
+	if err != nil {
+		return certs, fmt.Errorf("renew certs: %w", err)
+	}
+	if len(renewed) > 0 {
+		brlog.BRCD.Infof("Renewed RPC certificates: %s", strings.Join(renewed, ", "))
 	}
 	return certs, nil
 }
