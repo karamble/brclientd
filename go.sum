@@ -415,8 +415,8 @@ github.com/juju/qthttptest v0.0.1/go.mod h1://LCf/Ls22/rPw2u1yWukUJvYtfPY4nYpWUl
 github.com/juju/schema v1.0.0/go.mod h1:Y+ThzXpUJ0E7NYYocAbuvJ7vTivXfrof/IfRPq/0abI=
 github.com/juju/webbrowser v0.0.0-20160309143629-54b8c57083b4/go.mod h1:G6PCelgkM6cuvyD10iYJsjLBsSadVXtJ+nBxFAxE2BU=
 github.com/julienschmidt/httprouter v1.2.0/go.mod h1:SYymIcj16QtmaHHD7aYtjjsJG7VTCxuUUipMqKk8s4w=
-github.com/karamble/brmcp v0.1.1-0.20260927122447-98e5c37a0d7d h1:nwJzIcF/t8HClc+euiSCc6+G350Za0lios2yjgFG56o=
-github.com/karamble/brmcp v0.1.1-0.20260927122447-98e5c37a0d7d/go.mod h1:OBQunjwMokhYpI6WHjOP6qhVf0tnTI3FH7WaJSs4I9A=
+github.com/karamble/brmcp v0.1.1-0.20261217011143-9a32b39b1afd h1:QDKybHda3vU7L7AT7EBeNckHX2vw7FbJu0uPE5BZ9Wc=
+github.com/karamble/brmcp v0.1.1-0.20261217011143-9a32b39b1afd/go.mod h1:kLLQpIjjOX0Fh10WADDdUTpqpuWOcXlE7V/vaxUyk2Y=
 github.com/kisielk/errcheck v1.5.0/go.mod h1:pFxgyoBC7bSaBwPgfKdkLd5X25qrDl4LWUI2bnpBCr8=
 github.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=
 github.com/kkdai/bstream v1.0.0 h1:Se5gHwgp2VT2uHfDrkbbgbgEvV9cimLELwrPJctSjg8=

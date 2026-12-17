@@ -44,10 +44,14 @@ func mcpWriteJSON(w http.ResponseWriter, v any) {
 // Token is set only on the reply to a save that minted one. The bridge keeps
 // just a hash, so this is the single moment the plaintext can be handed on;
 // every other reply leaves it empty and reports TokenSet.
+//
+// Cert is the listener's public TLS certificate while TLS is on, so the
+// dashboard can offer it for download.
 type mcpSettingsReply struct {
 	bridge.Settings
 	Token      string                `json:"token,omitempty"`
 	LastDenied *bridge.DeniedAttempt `json:"last_denied,omitempty"`
+	Cert       *bridge.CertInfo      `json:"cert,omitempty"`
 }
 
 // handleMCPSettings serves GET/POST /settings/mcpclient.
@@ -58,7 +62,7 @@ func (s *StatusServer) handleMCPSettings(w http.ResponseWriter, r *http.Request)
 	}
 	switch r.Method {
 	case http.MethodGet:
-		mcpWriteJSON(w, mcpSettingsReply{Settings: b.Settings(), LastDenied: b.LastDenied()})
+		mcpWriteJSON(w, mcpSettingsReply{Settings: b.Settings(), LastDenied: b.LastDenied(), Cert: b.CertInfo()})
 	case http.MethodPost:
 		var req bridge.Settings
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -71,7 +75,7 @@ func (s *StatusServer) handleMCPSettings(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		mcpWriteJSON(w, mcpSettingsReply{
-			Settings: b.Settings(), Token: minted, LastDenied: b.LastDenied(),
+			Settings: b.Settings(), Token: minted, LastDenied: b.LastDenied(), Cert: b.CertInfo(),
 		})
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)

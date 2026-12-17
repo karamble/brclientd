@@ -220,7 +220,7 @@ config file).
 
 | Route | Purpose |
 | ----- | ------- |
-| `/settings/mcpclient` | MCP client settings: enable, token, mode, caps, allowed bots, allowed IPs |
+| `/settings/mcpclient` | MCP client settings: enable, token, mode, caps, allowed bots, allowed IPs, TLS |
 | `/mcp/pending` | payments waiting for approval |
 | `/mcp/pending/resolve` | approve or deny a pending payment |
 | `/mcp/spend` | recorded payments and spend totals |
@@ -263,7 +263,11 @@ accepts (single IPs or CIDR ranges; empty means any address) - a request
 from anywhere else is answered with the same generic 401 as a bad token.
 The settings reply carries `last_denied` (the most recent denied address
 and time, cleared by the next successful request) so the dashboard can
-offer the observed address for allowing. The listen address comes from
+offer the observed address for allowing. With `tls` on the listener
+serves HTTPS with a self-signed P-521 certificate covering localhost and
+the names in `tls_hosts` (`renew_cert` asks for a new one), and the reply
+carries `cert`: the public certificate, its SHA-256 fingerprint, expiry
+and names, so the dashboard can offer it for download. The listen address comes from
 the `[mcp options]` config section (`mcp.mcplisten`, default
 `127.0.0.1:8891`) and takes effect on restart; everything else is runtime
 configuration via `/settings/mcpclient` on the status REST.
