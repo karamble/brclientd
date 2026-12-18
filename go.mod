@@ -11,7 +11,7 @@ require (
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/jessevdk/go-flags v1.6.1
 	github.com/jrick/logrotate v1.1.2
-	github.com/karamble/brmcp v0.1.1-0.20261217181447-8fe5c6f119e8
+	github.com/karamble/brmcp v0.2.0
 	github.com/pelletier/go-toml v1.9.5
 	golang.org/x/sync v0.25.0
 )
