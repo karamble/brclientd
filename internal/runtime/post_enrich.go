@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/companyzero/bisonrelay/rpc"
 	"github.com/companyzero/bisonrelay/zkidentity"
@@ -23,8 +25,12 @@ var postEmbedRE = regexp.MustCompile(`--(embed|download)\[(.*?)\]--`)
 
 const (
 	// feedTitleCap matches clientdb's maxTitleLen.
-	feedTitleCap   = 255
-	feedSnippetCap = 280
+	feedTitleCap        = 255
+	feedDescriptionCap  = 1024
+	feedSnippetCap      = 280
+	maxFeedEmbeds       = 64
+	maxEmbedMimeLen     = 255
+	maxEmbedDownloadLen = 128
 )
 
 // feedEmbed describes one --embed[...]-- tag without its inline payload;
@@ -84,14 +90,18 @@ type feedPost struct {
 // re-extracts the bytes on demand. "part" is accepted as an alias for "name"
 // because a relayed embed arrives re-serialized with part= (mdembeds
 // EmbeddedArgs.String) where the author wrote name=.
+//
+// All retained string fields are clamped and cloned so cached feed projections
+// never retain multi-megabyte values or pin the backing post body string.
 func parseEmbedArgs(inner string) feedEmbed {
 	var e feedEmbed
-	for _, part := range strings.Split(inner, ",") {
-		eq := strings.Index(part, "=")
-		if eq < 0 {
+	for rest := inner; rest != ""; {
+		part, after, _ := strings.Cut(rest, ",")
+		rest = after
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
 			continue
 		}
-		k, v := part[:eq], part[eq+1:]
 		switch k {
 		case "name", "part":
 			if e.Filename == "" {
@@ -110,10 +120,22 @@ func parseEmbedArgs(inner string) feedEmbed {
 				e.Size = n
 			}
 		case "alt":
-			if dec, err := url.QueryUnescape(v); err == nil {
+			// Clamp percent-encoded input before QueryUnescape so a multi-MB
+			// alt= value cannot force a large temporary allocation. A UTF-8
+			// rune is at most 4 bytes (12 bytes percent-encoded).
+			rawAlt := v
+			if maxEnc := feedTitleCap * 12; len(rawAlt) > maxEnc {
+				rawAlt = rawAlt[:maxEnc]
+				if n := len(rawAlt); n >= 1 && rawAlt[n-1] == '%' {
+					rawAlt = rawAlt[:n-1]
+				} else if n >= 2 && rawAlt[n-2] == '%' {
+					rawAlt = rawAlt[:n-2]
+				}
+			}
+			if dec, err := url.QueryUnescape(rawAlt); err == nil {
 				e.Alt = dec
 			} else {
-				e.Alt = v
+				e.Alt = rawAlt
 			}
 		case "download":
 			e.Download = v
@@ -123,12 +145,17 @@ func parseEmbedArgs(inner string) feedEmbed {
 			}
 		}
 	}
+	e.Filename = cloneTruncateRunes(e.Filename, feedTitleCap)
+	e.Alt = cloneTruncateRunes(e.Alt, feedTitleCap)
+	e.Mime = cloneTruncateRunes(e.Mime, maxEmbedMimeLen)
+	e.Download = cloneTruncateRunes(e.Download, maxEmbedDownloadLen)
 	return e
 }
 
 // stripEmbeds removes every embed tag from a post body, returning the plain
-// text between tags and the parsed embed list. Chat-side --download[...]--
-// tags are dropped without a feed entry, matching the dashboard renderer.
+// text between tags and the parsed embed list (capped at maxFeedEmbeds).
+// Chat-side --download[...]-- tags are dropped without a feed entry, matching
+// the dashboard renderer.
 func stripEmbeds(main string) (string, []feedEmbed) {
 	if main == "" {
 		return "", nil
@@ -142,7 +169,7 @@ func stripEmbeds(main string) (string, []feedEmbed) {
 	last := 0
 	for _, m := range matches {
 		b.WriteString(main[last:m[0]])
-		if main[m[2]:m[3]] == "embed" {
+		if main[m[2]:m[3]] == "embed" && len(embeds) < maxFeedEmbeds {
 			e := parseEmbedArgs(main[m[4]:m[5]])
 			e.Index = len(embeds)
 			embeds = append(embeds, e)
@@ -154,41 +181,70 @@ func stripEmbeds(main string) (string, []feedEmbed) {
 }
 
 // embedDataAt returns the mime and inline base64 payload of the idx-th
-// --embed[...]-- tag in a post body. Walked on demand so the feed path never
-// holds payload bytes.
+// --embed[...]-- tag in a post body. Walked incrementally on demand so the
+// feed path never holds payload bytes and scanning stops at idx.
 func embedDataAt(main string, idx int) (mime, dataB64 string, ok bool) {
 	n := 0
-	for _, m := range postEmbedRE.FindAllStringSubmatchIndex(main, -1) {
-		if main[m[2]:m[3]] != "embed" {
+	rest := main
+	for {
+		m := postEmbedRE.FindStringSubmatchIndex(rest)
+		if m == nil {
+			return "", "", false
+		}
+		kind := rest[m[2]:m[3]]
+		inner := rest[m[4]:m[5]]
+		rest = rest[m[1]:]
+		if kind != "embed" {
 			continue
 		}
 		if n != idx {
 			n++
 			continue
 		}
-		for _, part := range strings.Split(main[m[4]:m[5]], ",") {
-			eq := strings.Index(part, "=")
-			if eq < 0 {
+		for args := inner; args != ""; {
+			part, after, _ := strings.Cut(args, ",")
+			args = after
+			k, v, hasEq := strings.Cut(part, "=")
+			if !hasEq {
 				continue
 			}
-			switch part[:eq] {
+			switch k {
 			case "type":
-				mime = part[eq+1:]
+				mime = v
 			case "data":
-				dataB64 = part[eq+1:]
+				dataB64 = v
 			}
 		}
 		return mime, dataB64, dataB64 != ""
 	}
-	return "", "", false
+}
+
+func cloneTruncateRunes(s string, max int) string {
+	if s == "" {
+		return ""
+	}
+	return strings.Clone(truncateRunes(s, max))
 }
 
 func truncateRunes(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
+	if max <= 0 {
+		return ""
+	}
+	if len(s) <= max {
 		return s
 	}
-	return string(runes[:max])
+	count := 0
+	for i := range s {
+		if count == max {
+			p := s[:i]
+			if !utf8.ValidString(p) {
+				return string([]rune(p))
+			}
+			return strings.Clone(p)
+		}
+		count++
+	}
+	return s
 }
 
 // deriveTitle picks the feed title: the explicit title attribute when set,
@@ -200,13 +256,20 @@ func deriveTitle(attrs map[string]string, plain string) string {
 	if src == "" {
 		src = plain
 	}
-	src = strings.ReplaceAll(src, "\r", "\n")
-	for _, line := range strings.Split(src, "\n") {
+	for len(src) > 0 {
+		var line string
+		if idx := strings.IndexAny(src, "\r\n"); idx >= 0 {
+			line = src[:idx]
+			src = src[idx+1:]
+		} else {
+			line = src
+			src = ""
+		}
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		return truncateRunes(line, feedTitleCap)
+		return strings.Clone(truncateRunes(line, feedTitleCap))
 	}
 	return ""
 }
@@ -218,20 +281,20 @@ func fallbackEmbedTitle(embeds []feedEmbed) string {
 			continue
 		}
 		if e.Alt != "" {
-			return truncateRunes(e.Alt, feedTitleCap)
+			return cloneTruncateRunes(e.Alt, feedTitleCap)
 		}
 		if e.Filename != "" {
-			return e.Filename
+			return cloneTruncateRunes(e.Filename, feedTitleCap)
 		}
 		return "(image)"
 	}
 	if len(embeds) > 0 {
 		e := embeds[0]
 		if e.Alt != "" {
-			return truncateRunes(e.Alt, feedTitleCap)
+			return cloneTruncateRunes(e.Alt, feedTitleCap)
 		}
 		if e.Filename != "" {
-			return e.Filename
+			return cloneTruncateRunes(e.Filename, feedTitleCap)
 		}
 		return "(attachment)"
 	}
@@ -241,15 +304,62 @@ func fallbackEmbedTitle(embeds []feedEmbed) string {
 // deriveSnippet collapses the embed-stripped body into a single-spaced
 // preview capped at max runes. The bool reports whether content was cut.
 func deriveSnippet(plain string, max int) (string, bool) {
-	s := strings.Join(strings.Fields(plain), " ")
-	if s == "" {
+	if plain == "" {
 		return "", false
 	}
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s, false
+	var b strings.Builder
+	runeCount := 0
+	inSpace := false
+	hasWord := false
+	hasInvalid := false
+	finalizeTrunc := func() string {
+		s := b.String()
+		if hasInvalid {
+			s = string([]rune(s))
+		}
+		return strings.TrimSpace(s) + "..."
 	}
-	return strings.TrimSpace(string(runes[:max])) + "...", true
+	for i := 0; i < len(plain); {
+		r, size := utf8.DecodeRuneInString(plain[i:])
+		invalid := r == utf8.RuneError && size == 1
+		if !invalid && unicode.IsSpace(r) {
+			if hasWord {
+				inSpace = true
+			}
+			i += size
+			continue
+		}
+		if max <= 0 {
+			return "...", true
+		}
+		if inSpace {
+			if runeCount == max {
+				return finalizeTrunc(), true
+			}
+			b.WriteByte(' ')
+			runeCount++
+			inSpace = false
+			if runeCount == max {
+				return finalizeTrunc(), true
+			}
+		} else if runeCount == max {
+			return finalizeTrunc(), true
+		}
+		if !hasWord {
+			b.Grow(min(len(plain), max*2))
+			hasWord = true
+		}
+		b.WriteString(plain[i : i+size])
+		if invalid {
+			hasInvalid = true
+		}
+		runeCount++
+		i += size
+	}
+	if !hasWord {
+		return "", false
+	}
+	return b.String(), false
 }
 
 // firstImage picks the first image embed for the feed card hero.
@@ -403,9 +513,15 @@ func (s *StatusServer) handlePostsEmbedData(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "read post: "+err.Error(), http.StatusNotFound)
 		return
 	}
-	mime, dataB64, ok := embedDataAt(pm.Attributes[rpc.RMPMain], idx)
+	_, dataB64, ok := embedDataAt(pm.Attributes[rpc.RMPMain], idx)
 	if !ok {
 		http.Error(w, "no inline data at embed index", http.StatusNotFound)
+		return
+	}
+	// Reject oversized payloads before decoding (+2 accounts for trailing
+	// base64 padding slack; exact byte length is verified again below).
+	if int64(base64.StdEncoding.DecodedLen(len(dataB64))) > brMaxPayloadBytes+2 {
+		http.Error(w, "embed too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	raw, err := base64.StdEncoding.DecodeString(dataB64)
@@ -419,10 +535,30 @@ func (s *StatusServer) handlePostsEmbedData(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "embed too large", http.StatusRequestEntityTooLarge)
 		return
 	}
-	if mime == "" {
-		mime = http.DetectContentType(raw)
+	writeSafePeerEmbedResponse(w, raw)
+}
+
+// safeInlineEmbedMIMEs are the only raster formats served inline for
+// peer-supplied post embed bytes. Active formats (HTML, SVG, scripts) and
+// arbitrary peer-declared MIME types are forced to opaque downloads.
+var safeInlineEmbedMIMEs = map[string]bool{
+	"image/jpeg": true,
+	"image/png":  true,
+	"image/gif":  true,
+	"image/webp": true,
+}
+
+func writeSafePeerEmbedResponse(w http.ResponseWriter, raw []byte) {
+	detected := http.DetectContentType(raw)
+	ctype := "application/octet-stream"
+	if safeInlineEmbedMIMEs[detected] {
+		ctype = detected
+	} else {
+		w.Header().Set("Content-Disposition", "attachment")
 	}
-	w.Header().Set("Content-Type", mime)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	_, _ = w.Write(raw)
