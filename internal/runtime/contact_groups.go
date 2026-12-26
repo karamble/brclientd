@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/decred/slog"
 )
 
 // archivedGroupID is the reserved builtin group; it is never stored in the
@@ -50,13 +52,25 @@ type contactGroupsFile struct {
 type contactGroupsStore struct {
 	mu   sync.Mutex
 	path string
+	log  slog.Logger
 	data contactGroupsFile
 }
 
-func newContactGroupsStore(dataDir string) *contactGroupsStore {
-	s := &contactGroupsStore{path: filepath.Join(dataDir, "groups.json")}
+func newContactGroupsStore(dataDir string, log slog.Logger) *contactGroupsStore {
+	s := &contactGroupsStore{
+		path: filepath.Join(dataDir, "groups.json"),
+		log:  log,
+	}
 	if data, err := os.ReadFile(s.path); err == nil {
-		_ = json.Unmarshal(data, &s.data)
+		if err := json.Unmarshal(data, &s.data); err != nil {
+			if log != nil {
+				log.Warnf("Unable to parse groups.json (resetting to empty): %v", err)
+			}
+			backupCorruptFile(s.path, log)
+			s.data = contactGroupsFile{}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) && log != nil {
+		log.Warnf("Unable to read groups.json: %v", err)
 	}
 	if s.data.Contacts == nil {
 		s.data.Contacts = make(map[string]contactGroupAssignment)
@@ -64,16 +78,13 @@ func newContactGroupsStore(dataDir string) *contactGroupsStore {
 	return s
 }
 
-// persist writes the file; callers hold s.mu.
+// persist writes the file atomically; callers hold s.mu.
 func (s *contactGroupsStore) persist() error {
 	data, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(s.path, data, 0o600)
+	return atomicWriteFile(s.path, data, 0o600)
 }
 
 func (s *contactGroupsStore) autoArchiveDays() int {
@@ -91,8 +102,13 @@ func (s *contactGroupsStore) setAutoArchiveDays(n int) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.data.AutoArchiveDays
 	s.data.AutoArchiveDays = &n
-	return s.persist()
+	if err := s.persist(); err != nil {
+		s.data.AutoArchiveDays = prev
+		return err
+	}
+	return nil
 }
 
 // snapshot returns a copy of the stored state plus the effective threshold.
@@ -131,22 +147,31 @@ func (s *contactGroupsStore) groupExists(id string) bool {
 func (s *contactGroupsStore) assign(uidHex, group string, pinned bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev, hadPrev := s.data.Contacts[uidHex]
 	if group == "" {
 		delete(s.data.Contacts, uidHex)
-		return s.persist()
+	} else {
+		if group != archivedGroupID && !s.groupExists(group) {
+			return errors.New("unknown group")
+		}
+		if group != archivedGroupID {
+			pinned = false
+		}
+		s.data.Contacts[uidHex] = contactGroupAssignment{
+			Group:  group,
+			Pinned: pinned,
+			Since:  time.Now(),
+		}
 	}
-	if group != archivedGroupID && !s.groupExists(group) {
-		return errors.New("unknown group")
+	if err := s.persist(); err != nil {
+		if hadPrev {
+			s.data.Contacts[uidHex] = prev
+		} else {
+			delete(s.data.Contacts, uidHex)
+		}
+		return err
 	}
-	if group != archivedGroupID {
-		pinned = false
-	}
-	s.data.Contacts[uidHex] = contactGroupAssignment{
-		Group:  group,
-		Pinned: pinned,
-		Since:  time.Now(),
-	}
-	return s.persist()
+	return nil
 }
 
 func (s *contactGroupsStore) createGroup(name string) (contactGroup, error) {
@@ -164,13 +189,28 @@ func (s *contactGroupsStore) createGroup(name string) (contactGroup, error) {
 			return contactGroup{}, errors.New("group name already exists")
 		}
 	}
-	var rnd [4]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
+	var id string
+	for attempts := 0; attempts < 8; attempts++ {
+		var rnd [4]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return contactGroup{}, err
+		}
+		candidate := "g-" + hex.EncodeToString(rnd[:])
+		if !s.groupExists(candidate) {
+			id = candidate
+			break
+		}
+	}
+	if id == "" {
+		return contactGroup{}, errors.New("could not allocate unique group id")
+	}
+	g := contactGroup{ID: id, Name: name}
+	s.data.Groups = append(s.data.Groups, g)
+	if err := s.persist(); err != nil {
+		s.data.Groups = s.data.Groups[:len(s.data.Groups)-1]
 		return contactGroup{}, err
 	}
-	g := contactGroup{ID: "g-" + hex.EncodeToString(rnd[:]), Name: name}
-	s.data.Groups = append(s.data.Groups, g)
-	return g, s.persist()
+	return g, nil
 }
 
 func (s *contactGroupsStore) renameGroup(id, name string) error {
@@ -190,8 +230,13 @@ func (s *contactGroupsStore) renameGroup(id, name string) error {
 	}
 	for i := range s.data.Groups {
 		if s.data.Groups[i].ID == id {
+			prev := s.data.Groups[i].Name
 			s.data.Groups[i].Name = name
-			return s.persist()
+			if err := s.persist(); err != nil {
+				s.data.Groups[i].Name = prev
+				return err
+			}
+			return nil
 		}
 	}
 	return errors.New("unknown group")
@@ -214,24 +259,32 @@ func (s *contactGroupsStore) deleteGroup(id string) error {
 	if idx < 0 {
 		return errors.New("unknown group")
 	}
+	removedGroup := s.data.Groups[idx]
 	s.data.Groups = append(s.data.Groups[:idx], s.data.Groups[idx+1:]...)
+	var removedContacts map[string]contactGroupAssignment
 	for uid, a := range s.data.Contacts {
 		if a.Group == id {
+			if removedContacts == nil {
+				removedContacts = make(map[string]contactGroupAssignment)
+			}
+			removedContacts[uid] = a
 			delete(s.data.Contacts, uid)
 		}
 	}
-	return s.persist()
-}
-
-// archived reports whether the contact is currently in the archived group.
-func (s *contactGroupsStore) archived(uidHex string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.data.Contacts[uidHex].Group == archivedGroupID
+	if err := s.persist(); err != nil {
+		s.data.Groups = append(s.data.Groups, contactGroup{})
+		copy(s.data.Groups[idx+1:], s.data.Groups[idx:])
+		s.data.Groups[idx] = removedGroup
+		for uid, a := range removedContacts {
+			s.data.Contacts[uid] = a
+		}
+		return err
+	}
+	return nil
 }
 
 // maybeAutoUnarchive returns the contact to the regular list when it was
-// auto-archived and not pinned. Returns true when an unarchive happened.
+// auto-archived and not pinned. Returns true when an unarchive persisted.
 func (s *contactGroupsStore) maybeAutoUnarchive(uidHex string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -240,40 +293,60 @@ func (s *contactGroupsStore) maybeAutoUnarchive(uidHex string) bool {
 		return false
 	}
 	delete(s.data.Contacts, uidHex)
-	_ = s.persist()
-	return true
-}
-
-// autoArchive archives a contact with the Auto flag, but only when the
-// contact has no assignment yet (manual choices are never overridden).
-// Returns true when an assignment was made.
-func (s *contactGroupsStore) autoArchive(uidHex string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, ok := s.data.Contacts[uidHex]; ok {
+	if err := s.persist(); err != nil {
+		s.data.Contacts[uidHex] = a
+		if s.log != nil {
+			s.log.Warnf("Persist contact groups on auto-unarchive: %v", err)
+		}
 		return false
 	}
-	s.data.Contacts[uidHex] = contactGroupAssignment{
-		Group: archivedGroupID,
-		Auto:  true,
-		Since: time.Now(),
-	}
-	_ = s.persist()
 	return true
 }
 
-// prune drops assignments for contacts no longer in the addressbook.
-func (s *contactGroupsStore) prune(valid map[string]bool) {
+// autoArchiveBatch marks qualifying contacts as auto-archived (only when they
+// have no assignment yet, so manual choices are never overridden), drops
+// assignments for contacts no longer in valid, and writes groups.json at most
+// once. Returns the UIDs newly archived when persistence succeeds.
+func (s *contactGroupsStore) autoArchiveBatch(staleUIDs []string, valid map[string]bool) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	changed := false
-	for uid := range s.data.Contacts {
+	now := time.Now()
+	var archived []string
+	for _, uid := range staleUIDs {
+		if _, ok := s.data.Contacts[uid]; ok {
+			continue
+		}
+		s.data.Contacts[uid] = contactGroupAssignment{
+			Group: archivedGroupID,
+			Auto:  true,
+			Since: now,
+		}
+		archived = append(archived, uid)
+	}
+	var pruned map[string]contactGroupAssignment
+	for uid, a := range s.data.Contacts {
 		if !valid[uid] {
+			if pruned == nil {
+				pruned = make(map[string]contactGroupAssignment)
+			}
+			pruned[uid] = a
 			delete(s.data.Contacts, uid)
-			changed = true
 		}
 	}
-	if changed {
-		_ = s.persist()
+	if len(archived) == 0 && len(pruned) == 0 {
+		return nil
 	}
+	if err := s.persist(); err != nil {
+		for _, uid := range archived {
+			delete(s.data.Contacts, uid)
+		}
+		for uid, a := range pruned {
+			s.data.Contacts[uid] = a
+		}
+		if s.log != nil {
+			s.log.Warnf("Persist contact groups on sweep: %v", err)
+		}
+		return nil
+	}
+	return archived
 }

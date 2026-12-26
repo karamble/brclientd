@@ -80,13 +80,23 @@ type StatusServer struct {
 	ratesMu sync.RWMutex
 	rates   *ratesSwitch
 
+	// behaviorMu serializes POST /settings/behavior so settings.json and the
+	// live ratesSwitch cannot diverge under concurrent updates.
+	behaviorMu sync.Mutex
+
 	// backupMu serializes /backup requests; the backup holds a clientdb read
 	// transaction while it tars the whole data dir.
 	backupMu sync.Mutex
 
+	// filterMu serializes filter ID allocation and storage in POST /filters.
+	filterMu sync.Mutex
+
 	// remainOffline mirrors the last requested connection intent. BR has
 	// no getter for it (GoOnline/RemainOffline only feed the ConnKeeper),
 	// and the daemon always boots online, so false is the right default.
+	// onlineOpMu serializes POST /connection mutations separately from
+	// onlineMu so GET /connection never blocks on ConnKeeper.
+	onlineOpMu    sync.Mutex
 	onlineMu      sync.RWMutex
 	remainOffline bool
 
@@ -98,6 +108,33 @@ type StatusServer struct {
 
 	mcpEngMu sync.Mutex
 	mcpEng   *bridge.Bridge
+
+	// stopCh is closed when Run begins shutting down so long-lived streaming
+	// handlers exit promptly without stalling srv.Shutdown for 5 seconds.
+	stopMu   sync.Mutex
+	stopCh   chan struct{}
+	stopDone bool
+}
+
+func (s *StatusServer) stopping() <-chan struct{} {
+	s.stopMu.Lock()
+	defer s.stopMu.Unlock()
+	if s.stopCh == nil {
+		s.stopCh = make(chan struct{})
+	}
+	return s.stopCh
+}
+
+func (s *StatusServer) signalStopping() {
+	s.stopMu.Lock()
+	if s.stopCh == nil {
+		s.stopCh = make(chan struct{})
+	}
+	if !s.stopDone {
+		close(s.stopCh)
+		s.stopDone = true
+	}
+	s.stopMu.Unlock()
 }
 
 // SetClient attaches a live *client.Client to the StatusServer once the BR
@@ -329,18 +366,26 @@ func (s *StatusServer) Run(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
+		s.signalStopping()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		srv.Shutdown(shutdown)
+		if err := srv.Shutdown(shutdown); err != nil {
+			_ = srv.Close()
+		}
 		return ctx.Err()
 	case <-s.RestartCh:
 		// Graceful shutdown drains the in-flight POST that already wrote
-		// its response before signaling the restart.
+		// its response before signaling the restart, while signalStopping
+		// unblocks long-lived streaming handlers immediately.
+		s.signalStopping()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		srv.Shutdown(shutdown)
+		if err := srv.Shutdown(shutdown); err != nil {
+			_ = srv.Close()
+		}
 		return ErrRestartRequested
 	case err := <-serveErr:
+		s.signalStopping()
 		return err
 	}
 }

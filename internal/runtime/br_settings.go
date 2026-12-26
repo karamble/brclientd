@@ -6,9 +6,16 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+
+	"github.com/decred/slog"
 )
+
+var errInvalidBehaviorSetting = errors.New("invalid behavior setting")
 
 // brSettings is the persisted shape of settings.json in the data dir. Pointer
 // fields distinguish "unset" (the Bison Relay ship default applies) from an
@@ -139,38 +146,88 @@ type brBehaviorUpdate struct {
 // takes effect only on the next daemon restart; the relaunch reads its new
 // values here.
 type brSettingsStore struct {
+	mu   sync.Mutex
 	path string
+	log  slog.Logger
 }
 
-func newBRSettingsStore(dataDir string) *brSettingsStore {
-	return &brSettingsStore{path: filepath.Join(dataDir, "settings.json")}
+func newBRSettingsStore(dataDir string, log slog.Logger) *brSettingsStore {
+	return &brSettingsStore{
+		path: filepath.Join(dataDir, "settings.json"),
+		log:  log,
+	}
 }
 
-func (s *brSettingsStore) load() brSettings {
+// loadLocked reads settings.json. Missing files return defaults with nil error;
+// unreadable or corrupt JSON returns an error so mutations never silently
+// overwrite persisted overrides with defaults. Caller must hold s.mu.
+func (s *brSettingsStore) loadLocked() (brSettings, error) {
 	var out brSettings
 	data, err := os.ReadFile(s.path)
 	if err != nil {
-		return out
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return out, err
 	}
-	_ = json.Unmarshal(data, &out)
-	return out
+	if err := json.Unmarshal(data, &out); err != nil {
+		return brSettings{}, fmt.Errorf("parse settings.json: %w", err)
+	}
+	return out, nil
 }
 
-func (s *brSettingsStore) save(cur brSettings) error {
+func (s *brSettingsStore) saveLocked(cur brSettings) error {
 	data, err := json.MarshalIndent(cur, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return err
+	return atomicWriteFile(s.path, data, 0o600)
+}
+
+func validateBehaviorUpdate(u brBehaviorUpdate) error {
+	checkRange := func(name string, p *int, minVal, maxVal int) error {
+		if p == nil {
+			return nil
+		}
+		if *p < minVal || *p > maxVal {
+			return fmt.Errorf("%w: %s must be between %d and %d", errInvalidBehaviorSetting, name, minVal, maxVal)
+		}
+		return nil
 	}
-	return os.WriteFile(s.path, data, 0o600)
+	checks := []error{
+		checkRange("idleRemoveDays", u.IdleRemoveDays, 0, 3650),
+		checkRange("autoHandshakeDays", u.AutoHandshakeDays, 0, 3650),
+		checkRange("gcInviteDays", u.GCInviteDays, 0, 365),
+		checkRange("compressLevel", u.CompressLevel, 0, 9),
+		checkRange("reconnectSecs", u.ReconnectSecs, 1, 3600),
+		checkRange("gcmqMaxLifetimeSecs", u.GcmqMaxLifetimeSecs, 1, 3600),
+		checkRange("gcmqUpdateSecs", u.GcmqUpdateSecs, 1, 3600),
+		checkRange("gcmqInitialSecs", u.GcmqInitialSecs, 1, 3600),
+		checkRange("tipRestartSecs", u.TipRestartSecs, 1, 86400),
+		checkRange("tipRerequestHours", u.TipRerequestHours, 1, 8760),
+		checkRange("tipMaxLifetimeHours", u.TipMaxLifetimeHours, 1, 8760),
+		checkRange("tipPayRetrySecs", u.TipPayRetrySecs, 1, 86400),
+		checkRange("mediateCooldownDays", u.MediateCooldownDays, 1, 3650),
+		checkRange("maxAutoMediate", u.MaxAutoMediate, 1, 1000),
+		checkRange("unkxdWarnHours", u.UnkxdWarnHours, 1, 8760),
+	}
+	for _, err := range checks {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // behavior resolves the persisted settings into concrete values, applying the
 // BR-shipped default for any unset field.
 func (s *brSettingsStore) behavior() brBehavior {
-	cur := s.load()
+	s.mu.Lock()
+	cur, err := s.loadLocked()
+	s.mu.Unlock()
+	if err != nil && s.log != nil {
+		s.log.Warnf("Unable to load settings.json (using defaults): %v", err)
+	}
 	b := brBehavior{
 		SendReceiveReceipts: defaultSendReceiveReceipts,
 		IdleRemoveDays:      defaultIdleRemoveDays,
@@ -261,7 +318,15 @@ func (s *brSettingsStore) behavior() brBehavior {
 // field set to its BR-shipped default is stored as unset (nil) so settings.json
 // holds only genuine overrides and revert-to-default clears the key.
 func (s *brSettingsStore) applyBehavior(u brBehaviorUpdate) error {
-	cur := s.load()
+	if err := validateBehaviorUpdate(u); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
 	if u.SendReceiveReceipts != nil {
 		cur.SendReceiveReceipts = clearIfDefaultBool(*u.SendReceiveReceipts, defaultSendReceiveReceipts)
 	}
@@ -327,7 +392,7 @@ func (s *brSettingsStore) applyBehavior(u brBehaviorUpdate) error {
 	if u.UnkxdWarnHours != nil {
 		cur.UnkxdWarnHours = clearIfDefaultInt(*u.UnkxdWarnHours, defaultUnkxdWarnHours)
 	}
-	return s.save(cur)
+	return s.saveLocked(cur)
 }
 
 func clearIfDefaultBool(v, def bool) *bool {

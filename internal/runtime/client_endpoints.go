@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"math"
 	"net/http"
 	goruntime "runtime"
 	"runtime/debug"
@@ -113,7 +114,7 @@ func (s *StatusServer) handleSetAvatar(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Avatar string `json:"avatar"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -150,7 +151,7 @@ func (s *StatusServer) handleSendMessage(w http.ResponseWriter, r *http.Request)
 		User    string `json:"user"`
 		Message string `json:"message"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -221,7 +222,7 @@ func (s *StatusServer) handleAcceptInvite(w http.ResponseWriter, r *http.Request
 	var req struct {
 		InviteBytes string `json:"inviteBytes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -260,13 +261,21 @@ func (s *StatusServer) handleTip(w http.ResponseWriter, r *http.Request) {
 		DCRAmount   float64 `json:"dcrAmount"`
 		MaxAttempts int32   `json:"maxAttempts"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	req.User = strings.TrimSpace(req.User)
 	if req.User == "" {
 		http.Error(w, "user is required", http.StatusBadRequest)
+		return
+	}
+	if math.IsNaN(req.DCRAmount) || math.IsInf(req.DCRAmount, 0) || req.DCRAmount <= 0 {
+		http.Error(w, "dcrAmount must be a positive finite number", http.StatusBadRequest)
+		return
+	}
+	if req.MaxAttempts <= 0 {
+		http.Error(w, "maxAttempts must be positive", http.StatusBadRequest)
 		return
 	}
 	user, err := resolveRecipient(c, req.User)

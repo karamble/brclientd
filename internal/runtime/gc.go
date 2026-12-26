@@ -220,7 +220,7 @@ func (s *StatusServer) handleGCCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -310,7 +310,7 @@ func (s *StatusServer) handleGCInvitesAccept(w http.ResponseWriter, r *http.Requ
 	var req struct {
 		IID uint64 `json:"iid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -335,7 +335,7 @@ func (s *StatusServer) handleGCBlockedReinviteDismiss(w http.ResponseWriter, r *
 	var req struct {
 		GCID string `json:"gcid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -372,7 +372,7 @@ func (s *StatusServer) handleGCInvite(w http.ResponseWriter, r *http.Request, gc
 	var req struct {
 		UID string `json:"uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -397,7 +397,7 @@ func (s *StatusServer) handleGCMessage(w http.ResponseWriter, r *http.Request, g
 		Message string          `json:"message"`
 		Mode    rpc.MessageMode `json:"mode"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -518,7 +518,7 @@ func (s *StatusServer) handleGCPart(w http.ResponseWriter, r *http.Request, gcid
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decodeJSON(w, r, maxControlJSONBytes, &req)
 	if err := c.PartFromGC(gcid, req.Reason); err != nil {
 		// PartFromGC deletes the GC before notifying members and the
 		// notify step errors spuriously when the GC has unKXd members
@@ -551,7 +551,7 @@ func (s *StatusServer) handleGCKill(w http.ResponseWriter, r *http.Request, gcid
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decodeJSON(w, r, maxControlJSONBytes, &req)
 	if err := c.KillGroupChat(gcid, req.Reason); err != nil {
 		http.Error(w, "kill: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -571,7 +571,7 @@ func (s *StatusServer) handleGCKick(w http.ResponseWriter, r *http.Request, gcid
 		UID    string `json:"uid"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -595,7 +595,7 @@ func (s *StatusServer) handleGCBlock(w http.ResponseWriter, r *http.Request, gci
 	var req struct {
 		UID string `json:"uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -619,7 +619,7 @@ func (s *StatusServer) handleGCUnblock(w http.ResponseWriter, r *http.Request, g
 	var req struct {
 		UID string `json:"uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -644,7 +644,7 @@ func (s *StatusServer) handleGCAdmins(w http.ResponseWriter, r *http.Request, gc
 		ExtraAdmins []string `json:"extra_admins"`
 		Reason      string   `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -673,7 +673,7 @@ func (s *StatusServer) handleGCOwner(w http.ResponseWriter, r *http.Request, gci
 		NewOwner string `json:"new_owner"`
 		Reason   string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -697,7 +697,7 @@ func (s *StatusServer) handleGCUpgrade(w http.ResponseWriter, r *http.Request, g
 	var req struct {
 		NewVersion uint8 `json:"new_version"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -716,7 +716,7 @@ func (s *StatusServer) handleGCAlias(w http.ResponseWriter, r *http.Request, gci
 	var req struct {
 		Alias string `json:"alias"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -735,7 +735,7 @@ func (s *StatusServer) handleGCResendList(w http.ResponseWriter, r *http.Request
 	var req struct {
 		UID string `json:"uid,omitempty"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decodeJSON(w, r, maxControlJSONBytes, &req)
 	var uidPtr *clientintf.UserID
 	if req.UID != "" {
 		var uid clientintf.UserID

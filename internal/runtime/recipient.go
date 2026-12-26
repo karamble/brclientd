@@ -58,6 +58,9 @@ func resolveRecipient(c *client.Client, s string) (*client.RemoteUser, error) {
 	}
 	var candidates []recipientCandidate
 	for _, e := range c.AddressBook() {
+		if e == nil || e.ID == nil {
+			continue
+		}
 		ru, err := c.UserByID(e.ID.Identity)
 		if err != nil {
 			continue

@@ -6,6 +6,7 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"regexp"
 	"time"
@@ -64,10 +65,12 @@ func (s *StatusServer) handleConnection(w http.ResponseWriter, r *http.Request) 
 		var req struct {
 			Online bool `json:"online"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		s.onlineOpMu.Lock()
+		defer s.onlineOpMu.Unlock()
 		if req.Online {
 			c.GoOnline()
 		} else {
@@ -101,11 +104,17 @@ func (s *StatusServer) handleBehavior(w http.ResponseWriter, r *http.Request) {
 		}{Saved: s.Settings.behavior(), Effective: effective})
 	case http.MethodPost:
 		var u brBehaviorUpdate
-		if err := json.NewDecoder(r.Body).Decode(&u); err != nil {
+		if err := decodeJSON(w, r, maxControlJSONBytes, &u); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
+		s.behaviorMu.Lock()
+		defer s.behaviorMu.Unlock()
 		if err := s.Settings.applyBehavior(u); err != nil {
+			if errors.Is(err, errInvalidBehaviorSetting) {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			http.Error(w, "persist settings: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -197,7 +206,7 @@ func (s *StatusServer) handleMediateIDs(w http.ResponseWriter, r *http.Request) 
 			Mediator string `json:"mediator"`
 			Target   string `json:"target"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -274,7 +283,7 @@ func (s *StatusServer) handleFilters(w http.ResponseWriter, r *http.Request) {
 		}{Filters: out})
 	case http.MethodPost:
 		var req filterOut
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -331,7 +340,9 @@ func (s *StatusServer) handleFilters(w http.ResponseWriter, r *http.Request) {
 			cf.GC = &gcid
 		}
 		// StoreContentFilter upserts by ID but never assigns one, so a
-		// create (id 0) must pick the next free ID itself.
+		// create (id 0) must pick the next free ID itself. Serialize under
+		// filterMu so concurrent creates cannot pick the same ID.
+		s.filterMu.Lock()
 		if cf.ID == 0 {
 			var max uint64
 			for _, existing := range c.ListContentFilters() {
@@ -341,7 +352,9 @@ func (s *StatusServer) handleFilters(w http.ResponseWriter, r *http.Request) {
 			}
 			cf.ID = max + 1
 		}
-		if err := c.StoreContentFilter(&cf); err != nil {
+		err = c.StoreContentFilter(&cf)
+		s.filterMu.Unlock()
+		if err != nil {
 			http.Error(w, "store filter: "+err.Error(), http.StatusBadGateway)
 			return
 		}
@@ -366,7 +379,7 @@ func (s *StatusServer) handleDeleteFilter(w http.ResponseWriter, r *http.Request
 	var req struct {
 		ID uint64 `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}

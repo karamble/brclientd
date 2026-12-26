@@ -6,10 +6,13 @@ package runtime
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/decred/slog"
 )
 
 // brNote is one persisted daemon notification. The live notif bus only
@@ -31,20 +34,33 @@ const maxStoredNotes = 100
 type notificationStore struct {
 	mu    sync.Mutex
 	path  string
+	log   slog.Logger
 	notes []brNote
 	next  int64
 }
 
-func newNotificationStore(dataDir string) *notificationStore {
-	s := &notificationStore{path: filepath.Join(dataDir, "notifications.json"), next: 1}
+func newNotificationStore(dataDir string, log slog.Logger) *notificationStore {
+	s := &notificationStore{
+		path: filepath.Join(dataDir, "notifications.json"),
+		log:  log,
+		next: 1,
+	}
 	data, err := os.ReadFile(s.path)
 	if err == nil {
-		_ = json.Unmarshal(data, &s.notes)
+		if err := json.Unmarshal(data, &s.notes); err != nil {
+			if log != nil {
+				log.Warnf("Unable to parse notifications.json (resetting to empty): %v", err)
+			}
+			backupCorruptFile(s.path, log)
+			s.notes = nil
+		}
 		for _, n := range s.notes {
 			if n.ID >= s.next {
 				s.next = n.ID + 1
 			}
 		}
+	} else if !errors.Is(err, os.ErrNotExist) && log != nil {
+		log.Warnf("Unable to read notifications.json: %v", err)
 	}
 	return s
 }
@@ -73,10 +89,17 @@ func (s *notificationStore) addLink(severity, subject, detail, uid, link string)
 	s.persistLocked()
 }
 
-// persistLocked writes the current notes to disk. The caller must hold s.mu.
+// persistLocked writes the current notes atomically to disk. Caller holds s.mu.
 func (s *notificationStore) persistLocked() {
-	if data, err := json.MarshalIndent(s.notes, "", " "); err == nil {
-		_ = os.WriteFile(s.path, data, 0o600)
+	data, err := json.MarshalIndent(s.notes, "", " ")
+	if err != nil {
+		if s.log != nil {
+			s.log.Warnf("Marshal notifications.json: %v", err)
+		}
+		return
+	}
+	if err := atomicWriteFile(s.path, data, 0o600); err != nil && s.log != nil {
+		s.log.Warnf("Persist notifications.json: %v", err)
 	}
 }
 

@@ -9,8 +9,8 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -55,10 +55,20 @@ func (c *seederCache) load() {
 	defer c.mu.Unlock()
 	data, err := os.ReadFile(c.path)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && c.log != nil {
+			c.log.Warnf("Unable to read %s: %v", filepath.Base(c.path), err)
+		}
 		return
 	}
 	var e seederCacheEntry
-	if json.Unmarshal(data, &e) == nil && e.Server != "" {
+	if err := json.Unmarshal(data, &e); err != nil {
+		if c.log != nil {
+			c.log.Warnf("Unable to parse %s (resetting): %v", filepath.Base(c.path), err)
+		}
+		backupCorruptFile(c.path, c.log)
+		return
+	}
+	if e.Server != "" {
 		c.entry = e
 	}
 }
@@ -69,13 +79,8 @@ func (c *seederCache) saveLocked() {
 	if err != nil {
 		return
 	}
-	tmp := c.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	if err := atomicWriteFile(c.path, data, 0o600); err != nil {
 		c.log.Warnf("Persist seeder cache: %v", err)
-		return
-	}
-	if err := os.Rename(tmp, c.path); err != nil {
-		c.log.Warnf("Rename seeder cache: %v", err)
 	}
 }
 
@@ -103,19 +108,17 @@ func (c *seederCache) stale(apiURL string) (string, bool) {
 	return c.entry.Server, true
 }
 
-// canQuery enforces the seederCacheFailureFloor between QuerySeeder calls so
-// a hot retry loop cannot DoS bisonrelay.org/api/live when the cache is
-// cold.
-func (c *seederCache) canQuery() bool {
+// claimQuery atomically enforces seederCacheFailureFloor between QuerySeeder
+// calls so concurrent dial attempts cannot both pass the floor check and issue
+// duplicate requests to /api/live.
+func (c *seederCache) claimQuery() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return time.Since(c.lastQuery) >= seederCacheFailureFloor
-}
-
-func (c *seederCache) recordQuery() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	if time.Since(c.lastQuery) < seederCacheFailureFloor {
+		return false
+	}
 	c.lastQuery = time.Now()
+	return true
 }
 
 func (c *seederCache) put(apiURL, server string) {
@@ -137,14 +140,13 @@ func (c *seederCache) put(apiURL, server string) {
 // dial path as a hook.
 func cachedSeederDialer(brServer string, log slog.Logger, dialFunc clientintf.DialFunc, cachePath string) clientintf.Dialer {
 	cache := newSeederCache(cachePath, log)
-	apiURL := fmt.Sprintf("https://%s/api/live", brServer)
+	apiURL := seederLiveURL(brServer)
 
 	return func(ctx context.Context) (clientintf.Conn, *tls.ConnectionState, error) {
 		serverAddr, ok := cache.fresh(apiURL)
 		if !ok {
-			if cache.canQuery() {
+			if cache.claimQuery() {
 				log.Infof("Querying seeder at %v", apiURL)
-				cache.recordQuery()
 				server, err := seederclient.QuerySeeder(ctx, apiURL, seederclient.DialFunc(dialFunc))
 				if err != nil {
 					if fb, hadStale := cache.stale(apiURL); hadStale {

@@ -55,9 +55,12 @@ func (s *StatusServer) handleResourceRequests(w http.ResponseWriter, r *http.Req
 	defer keepalive.Stop()
 	enc := json.NewEncoder(w)
 	ctx := r.Context()
+	stop := s.stopping()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-stop:
 			return
 		case <-keepalive.C:
 			if _, err := w.Write([]byte("\n")); err != nil {
@@ -86,8 +89,16 @@ func (s *StatusServer) handleResourceFulfill(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var rep resourceReply
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, brMaxPayloadBytes)).Decode(&rep); err != nil {
+	// Resource replies carry base64-encoded Data inside JSON (~4/3 expansion),
+	// so bound the outer JSON body to base64(brMaxPayloadBytes) + 64 KiB for
+	// envelope/meta fields, then enforce brMaxPayloadBytes on decoded bytes.
+	maxJSONBytes := (brMaxPayloadBytes+2)/3*4 + (64 << 10)
+	if err := decodeJSON(w, r, maxJSONBytes, &rep); err != nil {
 		http.Error(w, "invalid reply: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if int64(len(rep.Data)) > brMaxPayloadBytes {
+		http.Error(w, "reply payload exceeds maximum BR message size", http.StatusRequestEntityTooLarge)
 		return
 	}
 	ctrl.FulfillResource(rep)

@@ -65,7 +65,7 @@ func (s *StatusServer) handleMCPSettings(w http.ResponseWriter, r *http.Request)
 		mcpWriteJSON(w, mcpSettingsReply{Settings: b.Settings(), LastDenied: b.LastDenied(), Cert: b.CertInfo()})
 	case http.MethodPost:
 		var req bridge.Settings
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -111,7 +111,7 @@ func (s *StatusServer) handleMCPPendingResolve(w http.ResponseWriter, r *http.Re
 		ID      string `json:"id"`
 		Approve bool   `json:"approve"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}

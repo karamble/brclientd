@@ -1723,6 +1723,11 @@ func formatDCR(dcr float64) string {
 // groupsSweeper periodically auto-archives contacts unheard for longer than
 // the configured threshold and prunes assignments of removed contacts.
 func groupsSweeper(ctx context.Context, c *client.Client, groups *contactGroupsStore, notifs *notifBus) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.AddressBookLoaded():
+	}
 	t := time.NewTicker(12 * time.Hour)
 	defer t.Stop()
 	for {
@@ -1740,8 +1745,9 @@ func sweepContactGroups(c *client.Client, groups *contactGroupsStore, notifs *no
 	cutoff := time.Now().AddDate(0, 0, -days)
 	entries := c.AddressBook()
 	valid := make(map[string]bool, len(entries))
+	var stale []string
 	for _, e := range entries {
-		if e.ID == nil {
+		if e == nil || e.ID == nil {
 			continue
 		}
 		uid := e.ID.Identity.String()
@@ -1760,15 +1766,17 @@ func sweepContactGroups(c *client.Client, groups *contactGroupsStore, notifs *no
 				ref = d.LastDecTime
 			}
 		}
-		if ref.Before(cutoff) && groups.autoArchive(uid) {
-			notifs.Publish(NotifEvent{
-				Type:      "contact-groups-changed",
-				Timestamp: time.Now(),
-				Payload:   map[string]any{"uid": uid, "group": archivedGroupID},
-			})
+		if ref.Before(cutoff) {
+			stale = append(stale, uid)
 		}
 	}
-	groups.prune(valid)
+	for _, uid := range groups.autoArchiveBatch(stale, valid) {
+		notifs.Publish(NotifEvent{
+			Type:      "contact-groups-changed",
+			Timestamp: time.Now(),
+			Payload:   map[string]any{"uid": uid, "group": archivedGroupID},
+		})
+	}
 }
 
 // proxiedDial is the dialer handed to the BR client for its own HTTP: nil

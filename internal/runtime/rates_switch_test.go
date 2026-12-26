@@ -65,7 +65,7 @@ func TestRatesSwitchStartsStopsAndClears(t *testing.T) {
 }
 
 func TestExchangeRatesSettingDefaultsOnAndPersists(t *testing.T) {
-	s := newBRSettingsStore(t.TempDir())
+	s := newBRSettingsStore(t.TempDir(), nil)
 	if !s.behavior().ExchangeRates {
 		t.Fatal("exchange rates off by default")
 	}
@@ -124,7 +124,7 @@ func TestRatesOffAnswersZerosWithoutAskingKraken(t *testing.T) {
 }
 
 func TestBehaviorEndpointSwitchesExchangeRatesLive(t *testing.T) {
-	s := &StatusServer{Settings: newBRSettingsStore(t.TempDir()), EffectiveBehavior: brBehavior{ExchangeRates: true}}
+	s := &StatusServer{Settings: newBRSettingsStore(t.TempDir(), nil), EffectiveBehavior: brBehavior{ExchangeRates: true}}
 	r := newRatesSwitch(context.Background(), func(ctx context.Context) { <-ctx.Done() }, func() {})
 	r.Set(true)
 	s.SetRatesSwitch(r)
