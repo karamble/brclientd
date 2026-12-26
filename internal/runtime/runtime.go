@@ -303,6 +303,11 @@ func Run(ctx context.Context, cfg Config) error {
 		return fmt.Errorf("check local identity: %w", err)
 	}
 
+	var localNick string
+	if id != nil {
+		localNick = id.Public.Nick
+	}
+
 	if !hasID {
 		cfg.Log.Infof("No local identity found; running pre-setup endpoint on %s", primaryListen(cfg.ClientRPCListen))
 		tracker.SetNeedsIdentity()
@@ -326,11 +331,15 @@ func Run(ctx context.Context, cfg Config) error {
 			return fmt.Errorf("pre-setup endpoint: %w", err)
 		}
 		cfg.Log.Infof("Pre-setup endpoint stopped; identity submitted")
-		id, _, _ = identity.Existing(gctx, cfg.DB)
+		if pub := preSetup.CreatedPublicIdentity(); pub != nil {
+			localNick = pub.Nick
+		} else if existing, _, _ := identity.Existing(gctx, cfg.DB); existing != nil {
+			localNick = existing.Public.Nick
+		}
 	}
-	if id != nil {
-		tracker.SetNick(id.Public.Nick)
-		cfg.Log.Infof("Local identity ready: nick=%q", id.Public.Nick)
+	if localNick != "" {
+		tracker.SetNick(localNick)
+		cfg.Log.Infof("Local identity ready: nick=%q", localNick)
 	}
 
 	// clientrpc starts AFTER identity provisioning so it can share the

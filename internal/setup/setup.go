@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/companyzero/bisonrelay/zkidentity"
@@ -78,6 +79,26 @@ type Server struct {
 	Listen       string
 	IdentityChan chan<- *zkidentity.FullIdentity
 	AppDataDir   string
+
+	// commitMu serializes the final commit of /create-identity and
+	// /restore-backup so only one bootstrap action can win.
+	commitMu   sync.Mutex
+	committed  bool
+	creating   bool
+	createdPub *zkidentity.PublicIdentity
+}
+
+// CreatedPublicIdentity returns a copy of the public identity submitted via
+// POST /create-identity, or nil if no identity was created by this Server.
+// Callers use it instead of racing clientdb persistence after Run returns.
+func (s *Server) CreatedPublicIdentity() *zkidentity.PublicIdentity {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
+	if s.createdPub == nil {
+		return nil
+	}
+	cp := *s.createdPub
+	return &cp
 }
 
 // Run blocks until either CreateIdentity succeeds (identity persisted, server
@@ -88,8 +109,10 @@ func (s *Server) Run(ctx context.Context) error {
 		return fmt.Errorf("load tls config: %w", err)
 	}
 
-	done := make(chan struct{})
-	restored := make(chan struct{})
+	// Buffer by 1 so a fast handler that completes before Run enters its
+	// select never drops its wakeup signal via the non-blocking send.
+	done := make(chan struct{}, 1)
+	restored := make(chan struct{}, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/create-identity", s.handleCreate(done))
 	mux.HandleFunc("/restore-backup", s.handleRestore(restored))
@@ -110,23 +133,25 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}()
 
+	shutdownServer := func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdown); err != nil {
+			_ = srv.Close()
+		}
+	}
+
 	select {
 	case err := <-serveErr:
 		return err
 	case <-ctx.Done():
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdown)
+		shutdownServer()
 		return ctx.Err()
 	case <-done:
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdown)
+		shutdownServer()
 		return nil
 	case <-restored:
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		srv.Shutdown(shutdown)
+		shutdownServer()
 		return ErrRestorePending
 	}
 }
@@ -159,12 +184,34 @@ func (s *Server) handleCreate(done chan<- struct{}) http.HandlerFunc {
 			http.Error(w, "create identity: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		s.commitMu.Lock()
+		if s.committed || s.creating {
+			s.commitMu.Unlock()
+			http.Error(w, "bootstrap action already in progress or completed", http.StatusConflict)
+			return
+		}
+		s.creating = true
+		s.commitMu.Unlock()
+
+		// Copy Public before handing id to IdentityChan because BR's
+		// loadLocalID zeroes id's private key slices in place once received.
+		pub := id.Public
+
 		select {
 		case s.IdentityChan <- id:
 		case <-r.Context().Done():
+			s.commitMu.Lock()
+			s.creating = false
+			s.commitMu.Unlock()
 			http.Error(w, "request cancelled", http.StatusServiceUnavailable)
 			return
 		}
+		s.commitMu.Lock()
+		s.committed = true
+		s.creating = false
+		s.createdPub = &pub
+		s.commitMu.Unlock()
+
 		s.Log.Infof("Local identity submitted: nick=%q name=%q", req.Nick, req.Name)
 		w.WriteHeader(http.StatusNoContent)
 		select {
@@ -193,15 +240,21 @@ func (s *Server) handleRestore(restored chan<- struct{}) http.HandlerFunc {
 			return
 		}
 		staging := StagingPath(s.AppDataDir)
-		partial := staging + ".partial"
-		f, err := os.OpenFile(partial, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		// Write to a per-request temp file so concurrent uploads cannot
+		// truncate or interleave each other's bytes; serialize only the final
+		// commit into staging so a stalled upload cannot block a retry.
+		f, err := os.CreateTemp(s.AppDataDir, StagingFileName+".partial-*")
 		if err != nil {
 			http.Error(w, "create staging file: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-		// The .partial name plus the atomic rename below guarantee a
-		// truncated upload never triggers a destructive restore on the
-		// next boot.
+		partial := f.Name()
+		if err := f.Chmod(0o600); err != nil {
+			f.Close()
+			os.Remove(partial)
+			http.Error(w, "chmod staging file: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
 		n, err := io.Copy(f, http.MaxBytesReader(w, r.Body, maxRestoreBytes))
 		if cerr := f.Close(); err == nil {
 			err = cerr
@@ -216,11 +269,21 @@ func (s *Server) handleRestore(restored chan<- struct{}) http.HandlerFunc {
 			http.Error(w, "empty body", http.StatusBadRequest)
 			return
 		}
+		s.commitMu.Lock()
+		if s.committed || s.creating {
+			s.commitMu.Unlock()
+			os.Remove(partial)
+			http.Error(w, "bootstrap action already in progress or completed", http.StatusConflict)
+			return
+		}
 		if err := os.Rename(partial, staging); err != nil {
+			s.commitMu.Unlock()
 			os.Remove(partial)
 			http.Error(w, "stage backup: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		s.committed = true
+		s.commitMu.Unlock()
 		s.Log.Infof("Restore backup staged at %s (%d bytes); restarting to extract", staging, n)
 		w.WriteHeader(http.StatusNoContent)
 		select {
