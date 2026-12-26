@@ -557,6 +557,24 @@ func TestKrakenDCRUSDDoesNotBlockConcurrentCallers(t *testing.T) {
 	}
 }
 
+func TestKrakenDCRUSDThrottlesAfterCancelledFetch(t *testing.T) {
+	s := &StatusServer{}
+	var calls atomic.Int32
+	rt := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, r.Context().Err()
+	})
+	httpc := &http.Client{Transport: rt}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.krakenDCRUSD(ctx, httpc)
+	s.krakenDCRUSD(context.Background(), httpc)
+	if n := calls.Load(); n != 1 {
+		t.Fatalf("Kraken requests = %d, want 1 within the interval", n)
+	}
+}
+
 func TestRateStateIsolatedPerStatusServer(t *testing.T) {
 	s1 := &StatusServer{}
 	s2 := &StatusServer{}

@@ -2715,6 +2715,9 @@ func (s *StatusServer) krakenDCRUSD(ctx context.Context, httpc *http.Client) flo
 	}
 	gen := s.krakenRate.gen
 	s.krakenRate.inFlight = true
+	// The attempt counts from its start, so a caller that gives up does not
+	// open the way for the next request.
+	s.krakenRate.lastTry = time.Now()
 	s.krakenRate.mu.Unlock()
 
 	price, err := fetchKrakenDCRUSD(ctx, httpc)
@@ -2726,14 +2729,8 @@ func (s *StatusServer) krakenDCRUSD(ctx context.Context, httpc *http.Client) flo
 		return 0
 	}
 	if err != nil {
-		// Only throttle after a real upstream failure, not when the caller's
-		// own request context was cancelled.
-		if ctx.Err() == nil {
-			s.krakenRate.lastTry = time.Now()
-		}
 		return s.krakenRate.dcrUSD
 	}
-	s.krakenRate.lastTry = time.Now()
 	s.krakenRate.dcrUSD = price
 	return price
 }
