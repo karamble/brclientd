@@ -494,17 +494,8 @@ func TestServeDownloadFileBlocksActiveHTMLAndSVG(t *testing.T) {
 	}
 }
 
-func TestCleanupStaleUploadsAndWriteUploadErrorHandling(t *testing.T) {
+func TestWriteUploadErrorHandling(t *testing.T) {
 	dir := t.TempDir()
-	stale := filepath.Join(dir, "aborted-upload.bin")
-	if err := os.WriteFile(stale, []byte("leftover"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := &StatusServer{UploadDir: dir}
-	s.cleanupStaleUploads()
-	if _, err := os.Stat(stale); !os.IsNotExist(err) {
-		t.Fatalf("stale upload remained after cleanupStaleUploads: %v", err)
-	}
 
 	badPath := filepath.Join(dir, "partial.bin")
 	if _, err := writeUpload(badPath, &failingReader{}); err == nil {

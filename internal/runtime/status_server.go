@@ -307,7 +307,6 @@ func (s *StatusServer) requestRestart() {
 // Run blocks until ctx is cancelled or the server fails.
 func (s *StatusServer) Run(ctx context.Context) error {
 	s.cleanupStaleBackupDirs()
-	s.cleanupStaleUploads()
 
 	tlsCfg, err := s.Certs.LoadServerTLSConfig()
 	if err != nil {
@@ -3582,9 +3581,9 @@ func (s *StatusServer) handleRedeemPaidInvite(w http.ResponseWriter, r *http.Req
 
 // handleSendFile accepts a multipart upload (fields: user, file) and hands
 // the file off to BR's file-transfer subsystem via c.SendFile. The uploaded
-// bytes are staged temporarily under UploadDir while c.SendFile transfers all
-// chunks to the relay, and the staged file is removed once c.SendFile returns
-// on both success and error.
+// bytes are staged under UploadDir. BR's send queue references that path per
+// chunk and resumes an unfinished send after a restart, so the staged file is
+// removed only once every queued item was sent.
 func (s *StatusServer) handleSendFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -3648,9 +3647,11 @@ func (s *StatusServer) handleSendFile(w http.ResponseWriter, r *http.Request) {
 	// unusable until the upstream fix that landed after v0.2.4.
 	progressChan := make(chan client.SendProgress, 16)
 	progressDone := make(chan struct{})
+	var last client.SendProgress
 	go func() {
 		defer close(progressDone)
 		for prog := range progressChan {
+			last = prog
 			if s.Notifs == nil {
 				continue
 			}
@@ -3670,22 +3671,26 @@ func (s *StatusServer) handleSendFile(w http.ResponseWriter, r *http.Request) {
 	err = c.SendFile(ru.ID(), 0, storedPath, progressChan)
 	close(progressChan)
 	<-progressDone
-	if err != nil {
+	if sendFinished(last, err) {
 		_ = os.Remove(storedPath)
+	}
+	if err != nil {
 		http.Error(w, "send file: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	// BR's sendPreparedSendqItemListSync waits for the relay to ack each
-	// chunk before SendFile returns, so once we're here every byte has
-	// been read from the source file and the file is no longer referenced
-	// by the send queue. BR does not clean these up itself.
-	_ = os.Remove(storedPath)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"filename": safeName,
 		"size":     header.Size,
 	})
+}
+
+// sendFinished reports whether a file send got every queued item out.
+// SendFile returns nil for a send that was cut short, so the last progress
+// report decides.
+func sendFinished(last client.SendProgress, err error) bool {
+	return err == nil && last.Err == nil && last.Total > 0 && last.Sent == last.Total
 }
 
 func sanitizeUploadName(name string) string {
@@ -3723,23 +3728,6 @@ func storeUpload(dir, name string, src io.Reader) (string, error) {
 		}
 	}
 	return "", errors.New("could not find a free upload filename")
-}
-
-// cleanupStaleUploads removes orphaned staged upload files left behind in
-// UploadDir by an abrupt crash or kill during /files/send or /shared-files/add.
-// Safe to run once at StatusServer.Run startup before SetClient attaches a live
-// client (no upload endpoint can execute while currentClient() == nil).
-func (s *StatusServer) cleanupStaleUploads() {
-	if s.UploadDir == "" {
-		return
-	}
-	entries, err := os.ReadDir(s.UploadDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		_ = os.RemoveAll(filepath.Join(s.UploadDir, e.Name()))
-	}
 }
 
 func writeUpload(path string, src io.Reader) (string, error) {
