@@ -32,21 +32,23 @@ func downloadCapKey(uid, fid string) string {
 	return uid + "/" + fid
 }
 
+const downloadCapTTL = time.Hour
+
 // set records the cap and prunes entries whose metadata never arrived
 // (e.g. host offline) so the map cannot grow unbounded.
 func (t *downloadCapTracker) set(uid, fid string, maxCostAtoms uint64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for k, e := range t.m {
-		if time.Since(e.at) > time.Hour {
+		if time.Since(e.at) > downloadCapTTL {
 			delete(t.m, k)
 		}
 	}
 	t.m[downloadCapKey(uid, fid)] = capEntry{maxCostAtoms: maxCostAtoms, at: time.Now()}
 }
 
-// take returns and removes the cap for a download. Missing entries report
-// a zero cap, which allows free files only.
+// take returns and removes the cap for a download. Missing or expired entries
+// report a zero cap, which allows free files only.
 func (t *downloadCapTracker) take(uid, fid string) uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -56,5 +58,8 @@ func (t *downloadCapTracker) take(uid, fid string) uint64 {
 		return 0
 	}
 	delete(t.m, key)
+	if time.Since(e.at) > downloadCapTTL {
+		return 0
+	}
 	return e.maxCostAtoms
 }

@@ -5,6 +5,10 @@
 package runtime
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/companyzero/bisonrelay/rpc"
@@ -35,5 +39,25 @@ func TestBRLimitsMatchUpstream(t *testing.T) {
 func TestImportEmbedStaysUnderAPageReply(t *testing.T) {
 	if limit := int64(rpc.MaxPayloadSizeForVersion(rpc.MaxMsgSizeV0)); maxImportEmbedBytes >= limit {
 		t.Errorf("import embed cap %d does not leave room under a %d page reply", maxImportEmbedBytes, limit)
+	}
+}
+
+func TestMaxContentJSONBytesCoversBRPayloadWithBase64Overhead(t *testing.T) {
+	wantMin := (brMaxPayloadBytes+2)/3*4 + (64 << 10)
+	if maxContentJSONBytes < wantMin {
+		t.Fatalf("maxContentJSONBytes = %d, want at least %d (base64 overhead over brMaxPayloadBytes=%d)",
+			maxContentJSONBytes, wantMin, brMaxPayloadBytes)
+	}
+
+	// A 5 MiB JSON post body fits well within brMaxPayloadBytes (10 MiB) and
+	// must decode through decodeJSON without hitting MaxBytesError.
+	body := `{"post":"` + strings.Repeat("a", 5<<20) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/posts/new", bytes.NewBufferString(body))
+	rec := httptest.NewRecorder()
+	var dst struct {
+		Post string `json:"post"`
+	}
+	if err := decodeJSON(rec, req, maxContentJSONBytes, &dst); err != nil {
+		t.Fatalf("decodeJSON rejected valid 5 MiB payload: %v", err)
 	}
 }

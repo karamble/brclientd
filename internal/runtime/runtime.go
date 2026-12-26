@@ -110,9 +110,9 @@ func Run(ctx context.Context, cfg Config) error {
 	reinvites := newGCReinviteTracker()
 	unrepl := newUnreplTracker()
 	downloadCaps := newDownloadCapTracker()
-	notes := newNotificationStore(cfg.DataDir)
-	brSettings := newBRSettingsStore(cfg.DataDir)
-	groups := newContactGroupsStore(cfg.DataDir)
+	notes := newNotificationStore(cfg.DataDir, cfg.Log)
+	brSettings := newBRSettingsStore(cfg.DataDir, cfg.Log)
+	groups := newContactGroupsStore(cfg.DataDir, cfg.Log)
 	effectiveBehavior := brSettings.behavior()
 	restartCh := make(chan struct{})
 
@@ -183,7 +183,7 @@ func Run(ctx context.Context, cfg Config) error {
 		if err := waitForDcrlndUnlocked(gctx, dcrlndPay, tracker, cfg.LogFn("LNGT")); err != nil {
 			return err
 		}
-		if err := waitForChannelToHub(gctx, dcrlndPay, tracker, outHTTP, cfg.LogFn("CHGT")); err != nil {
+		if err := waitForChannelToHub(gctx, dcrlndPay, tracker, outHTTP, cfg.BRServer, cfg.BRServerDirect, cfg.LogFn("CHGT")); err != nil {
 			return err
 		}
 	}
