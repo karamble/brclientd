@@ -51,10 +51,10 @@ type DcrlndOptions struct {
 }
 
 // ClientRPCOptions configure the JSON-RPC over WebSocket clientrpc surface
-// (config section `[clientrpc]`). Reserved for phase 3+.
+// (config section `[clientrpc]`).
 type ClientRPCOptions struct {
 	Listen          []string `long:"listen" description:"Add an interface/port to listen on for clientrpc"`
-	IssueClientCert bool     `long:"issueclientcert" description:"Auto-generate the rpc-client cert pair on first run"`
+	IssueClientCert bool     `long:"issueclientcert" description:"Deprecated no-op: rpc-client cert pair is always generated on first run"`
 }
 
 // StatusOptions configure the /status HTTP endpoint that surfaces BR client
