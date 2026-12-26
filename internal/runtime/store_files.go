@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"mime"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -128,9 +129,10 @@ func (s *storeController) listStoreFiles() ([]storeFileInfo, error) {
 
 // isStoreImageSlot reports whether the destination is a display image shown to
 // customers (the header banner or a product cover), which must be a real image.
+// The path is cleaned before checking so traversal or duplicate slashes cannot
+// slip past the check.
 func isStoreImageSlot(relPath string) bool {
-	rel := strings.ToLower(strings.TrimSpace(relPath))
-	rel = strings.TrimPrefix(rel, "./")
+	rel := strings.TrimPrefix(path.Clean("/"+strings.ToLower(strings.TrimSpace(filepath.ToSlash(relPath)))), "/")
 	return rel == "banner.jpg" || strings.HasPrefix(rel, "covers/")
 }
 
@@ -142,27 +144,49 @@ func isImageFilename(relPath string) bool {
 	return false
 }
 
-// readStoreFile returns one file's bytes and mime for preview or download.
-func (s *storeController) readStoreFile(relPath string) ([]byte, string, error) {
+// openStoreFile opens one regular media file inside the store dir via os.Root
+// so symlinks cannot escape storeDir, allowing callers to stream via
+// http.ServeContent without loading the entire file into memory.
+func (s *storeController) openStoreFile(relPath string) (*os.File, os.FileInfo, string, error) {
 	rel, err := s.validateStoreMediaRel(relPath)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	data, err := os.ReadFile(filepath.Join(s.storeDir, rel))
+	root, err := os.OpenRoot(s.storeDir)
 	if err != nil {
-		return nil, "", err
+		return nil, nil, "", err
 	}
-	return data, mime.TypeByExtension(filepath.Ext(rel)), nil
+	defer root.Close()
+	fi, err := root.Lstat(rel)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, nil, "", fmt.Errorf("not a regular file")
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return f, fi, mime.TypeByExtension(path.Ext(rel)), nil
 }
 
-// deleteStoreFile removes one media file under the store dir. Templates and the
-// operational subdirs are off-limits.
+// deleteStoreFile removes one media file under the store dir via os.Root.
+// Templates and the operational subdirs are off-limits.
 func (s *storeController) deleteStoreFile(relPath string) error {
 	rel, err := s.validateStoreMediaRel(relPath)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(s.storeDir, rel)); err != nil && !os.IsNotExist(err) {
+	root, err := os.OpenRoot(s.storeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(rel); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

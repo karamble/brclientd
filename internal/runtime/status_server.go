@@ -2014,17 +2014,30 @@ func (s *StatusServer) handleStoreMode(w http.ResponseWriter, r *http.Request) {
 		writeStoreMode(w, ctrl.Mode())
 	case http.MethodPost:
 		var req storeMode
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
 		switch req.Mode {
 		case hostModeOff, hostModePages, hostModeStore:
 		default:
-			req.Mode = hostModeOff
+			http.Error(w, "invalid mode: must be off, pages, or store", http.StatusBadRequest)
+			return
 		}
-		if req.Mode == hostModeStore && req.PayType != "ln" && req.PayType != "onchain" {
-			req.PayType = "ln"
+		if req.Mode == hostModeStore {
+			if req.PayType == "" {
+				req.PayType = "ln"
+			} else if req.PayType != "ln" && req.PayType != "onchain" {
+				http.Error(w, "invalid pay_type: must be ln or onchain", http.StatusBadRequest)
+				return
+			}
+		} else if req.PayType != "" && req.PayType != "ln" && req.PayType != "onchain" {
+			http.Error(w, "invalid pay_type: must be ln or onchain", http.StatusBadRequest)
+			return
+		}
+		if math.IsNaN(req.ShipCharge) || math.IsInf(req.ShipCharge, 0) || req.ShipCharge < 0 {
+			http.Error(w, "ship_charge must be a finite non-negative number", http.StatusBadRequest)
+			return
 		}
 		if err := ctrl.SetMode(req); err != nil {
 			http.Error(w, "set store mode: "+err.Error(), http.StatusBadGateway)
@@ -2070,7 +2083,7 @@ func (s *StatusServer) handleStoreProducts(w http.ResponseWriter, r *http.Reques
 			storeProduct
 			Create bool `json:"create"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeJSON(w, r, maxContentJSONBytes, &body); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -2098,7 +2111,7 @@ func (s *StatusServer) handleStoreProductDelete(w http.ResponseWriter, r *http.R
 	var req struct {
 		SKU string `json:"sku"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2143,6 +2156,7 @@ func (s *StatusServer) handleStoreFileUpload(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "store controller not yet ready", http.StatusServiceUnavailable)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartUploadBytes)
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
 		http.Error(w, "parse multipart: "+err.Error(), http.StatusBadRequest)
 		return
@@ -2159,13 +2173,19 @@ func (s *StatusServer) handleStoreFileUpload(w http.ResponseWriter, r *http.Requ
 	if relPath == "" {
 		relPath = header.Filename
 	}
+	cleanRel, err := ctrl.validateStoreMediaRel(relPath)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	// The cover (covers/<sku>.jpg) and header banner are display images shown to
-	// every customer; only allow image files at those destinations.
-	if isStoreImageSlot(relPath) && !isImageFilename(relPath) {
+	// every customer; only allow image files at those destinations. Checked on
+	// the cleaned path so traversal or double slashes cannot slip past.
+	if isStoreImageSlot(cleanRel) && !isImageFilename(cleanRel) {
 		http.Error(w, "cover and banner must be image files (jpg, png, webp, gif)", http.StatusBadRequest)
 		return
 	}
-	saved, err := ctrl.saveStoreFile(relPath, overwrite, file)
+	saved, err := ctrl.saveStoreFile(cleanRel, overwrite, file)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -2208,7 +2228,7 @@ func (s *StatusServer) handleStoreFileGet(w http.ResponseWriter, r *http.Request
 		http.Error(w, "store controller not yet ready", http.StatusServiceUnavailable)
 		return
 	}
-	data, mimeType, err := ctrl.readStoreFile(r.URL.Query().Get("path"))
+	f, fi, mimeType, err := ctrl.openStoreFile(r.URL.Query().Get("path"))
 	if os.IsNotExist(err) {
 		http.Error(w, "file not found", http.StatusNotFound)
 		return
@@ -2217,11 +2237,13 @@ func (s *StatusServer) handleStoreFileGet(w http.ResponseWriter, r *http.Request
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	defer f.Close()
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", mimeType)
-	_, _ = w.Write(data)
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
 }
 
 // handleStoreFileDelete removes one media file under the store dir. Body: {path}.
@@ -2238,7 +2260,7 @@ func (s *StatusServer) handleStoreFileDelete(w http.ResponseWriter, r *http.Requ
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2311,7 +2333,7 @@ func (s *StatusServer) handleStoreTemplateSave(w http.ResponseWriter, r *http.Re
 		Name    string `json:"name"`
 		Content string `json:"content"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2336,7 +2358,7 @@ func (s *StatusServer) handleStoreTemplateDelete(w http.ResponseWriter, r *http.
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2363,7 +2385,7 @@ func (s *StatusServer) handleStoreOrderStatus(w http.ResponseWriter, r *http.Req
 		ID     uint64 `json:"id"`
 		Status string `json:"status"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2391,7 +2413,7 @@ func (s *StatusServer) handleStoreOrderComment(w http.ResponseWriter, r *http.Re
 		ID      uint64 `json:"id"`
 		Comment string `json:"comment"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}

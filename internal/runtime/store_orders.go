@@ -96,11 +96,7 @@ func writeStoreOrder(path string, o *simplestore.Order) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return atomicWriteFile(path, data, 0o600)
 }
 
 // dmBuyer best-effort DMs the order's buyer. Errors are ignored (the order
@@ -124,20 +120,26 @@ func (s *storeController) setOrderStatus(uidHex string, id uint64, status string
 	if err != nil {
 		return err
 	}
+	s.ordersMu.Lock()
 	o, err := readStoreOrder(path)
 	if err != nil {
+		s.ordersMu.Unlock()
 		return fmt.Errorf("read order: %w", err)
 	}
 	oldStatus := o.Status
 	o.Status = simplestore.OrderStatus(status)
 	if err := writeStoreOrder(path, o); err != nil {
+		s.ordersMu.Unlock()
 		return err
 	}
+	shouldSendFiles := oldStatus == simplestore.StatusPlaced && o.Status == simplestore.StatusPaid
+	s.ordersMu.Unlock()
+
 	s.dmBuyer(uidHex, fmt.Sprintf("Your order #%d is now %q.", id, status))
 	// Auto-settlement delivers files when it marks an order paid; a manual
 	// placed->paid bypasses it, so deliver here. The guard prevents resends on
 	// re-saving paid or shipped/completed->paid (already delivered).
-	if oldStatus == simplestore.StatusPlaced && o.Status == simplestore.StatusPaid {
+	if shouldSendFiles {
 		s.sendOrderFiles(o)
 	}
 	return nil
@@ -160,6 +162,7 @@ func (s *storeController) cancelIfExpired(order *simplestore.Order, msg string) 
 	}
 	path, err := s.orderPath(order.User.String(), uint64(order.ID))
 	if err == nil {
+		s.ordersMu.Lock()
 		if o, rerr := readStoreOrder(path); rerr == nil {
 			o.Status = simplestore.StatusCanceled
 			if werr := writeStoreOrder(path, o); werr != nil {
@@ -167,6 +170,7 @@ func (s *storeController) cancelIfExpired(order *simplestore.Order, msg string) 
 			}
 			order = o
 		}
+		s.ordersMu.Unlock()
 	}
 	s.publishOrder("store-order-status", order, msg)
 	s.addOrderNote("Store order expired", order)
@@ -255,8 +259,10 @@ func (s *storeController) addOrderComment(uidHex string, id uint64, comment stri
 	if err != nil {
 		return err
 	}
+	s.ordersMu.Lock()
 	o, err := readStoreOrder(path)
 	if err != nil {
+		s.ordersMu.Unlock()
 		return fmt.Errorf("read order: %w", err)
 	}
 	o.Comments = append(o.Comments, simplestore.OrderComment{
@@ -265,8 +271,10 @@ func (s *storeController) addOrderComment(uidHex string, id uint64, comment stri
 		Comment:   comment,
 	})
 	if err := writeStoreOrder(path, o); err != nil {
+		s.ordersMu.Unlock()
 		return err
 	}
+	s.ordersMu.Unlock()
 	s.dmBuyer(uidHex, fmt.Sprintf("New message about your order #%d: %s", id, comment))
 	return nil
 }
