@@ -269,6 +269,19 @@ func Run(ctx context.Context, cfg Config) error {
 		return runPostRestoreKXReset(gctx, c, tracker, kxMarker, cfg.LogFn("KXRS"))
 	})
 
+	// A contact whose oversized unacknowledged message was removed at start
+	// gets its session reset once the server session is up.
+	unackedMarker := setup.UnackedResetMarkerPath(cfg.AppDataDir)
+	g.Go(func() error {
+		return runUnackedKXReset(gctx, tracker, unackedMarker, func(uid clientintf.UserID) (string, error) {
+			ru, err := c.UserByID(uid)
+			if err != nil {
+				return "", errUnackedResetNoContact
+			}
+			return ru.Nick(), c.ResetRatchet(uid)
+		}, notes, cfg.LogFn("KXRS"))
+	})
+
 	// Bind the resource provider for the persisted/default hosting mode (pages
 	// or simplestore) now that the client exists, and expose the controller so
 	// the dashboard can flip modes at runtime.

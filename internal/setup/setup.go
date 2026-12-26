@@ -59,6 +59,17 @@ func KXResetMarkerPath(appDataDir string) string {
 	return filepath.Join(appDataDir, KXResetMarkerName)
 }
 
+// UnackedResetMarkerName lists, one hex user ID per line, the contacts whose
+// oversized unacknowledged message was removed at start. The session with each
+// is reset once connected. Lives in the app data dir beside the restore marker.
+const UnackedResetMarkerName = "unacked-kxreset-pending"
+
+// UnackedResetMarkerPath returns the marker location for pending session
+// resets after removed unacknowledged messages.
+func UnackedResetMarkerPath(appDataDir string) string {
+	return filepath.Join(appDataDir, UnackedResetMarkerName)
+}
+
 // ErrRestorePending signals that a restore tarball was staged and the daemon
 // must exit so its supervisor relaunch can extract it at boot.
 var ErrRestorePending = errors.New("restore backup staged; restart required")

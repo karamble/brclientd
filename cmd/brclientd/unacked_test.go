@@ -40,12 +40,18 @@ func TestDropOversizedUnackedRMs(t *testing.T) {
 	fits := write(1, limit)
 	oversized := write(2, limit+1)
 
-	dropOversizedUnackedRMs(root, slog.Disabled)
+	marker := filepath.Join(root, "marker")
+	dropOversizedUnackedRMs(root, marker, slog.Disabled)
 
 	if _, err := os.Stat(fits); err != nil {
 		t.Errorf("message at the limit was removed: %v", err)
 	}
 	if _, err := os.Stat(oversized); !os.IsNotExist(err) {
 		t.Errorf("oversized message is still there: %v", err)
+	}
+	var want clientdb.UnackedRM
+	want.UID[0] = 2
+	if got, _ := os.ReadFile(marker); string(got) != want.UID.String()+"\n" {
+		t.Errorf("marker = %q, want the contact of the removed message", got)
 	}
 }

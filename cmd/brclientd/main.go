@@ -79,7 +79,7 @@ func run(args []string) error {
 	}
 
 	idPaths := identity.PathsIn(cfg.DataDir)
-	dropOversizedUnackedRMs(idPaths.Root, brlog.BRCD)
+	dropOversizedUnackedRMs(idPaths.Root, setup.UnackedResetMarkerPath(cfg.AppDataDir), brlog.BRCD)
 	db, err := identity.OpenDB(idPaths, brlog.BRDB)
 	if err != nil {
 		return fmt.Errorf("open clientdb: %w", err)
