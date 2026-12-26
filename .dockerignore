@@ -1,0 +1,8 @@
+# Keep .git/ so Dockerfile's `git describe` can resolve main.Version
+# (paired with ARG BUILDKIT_CONTEXT_KEEP_GIT_DIR=1).
+*.log
+*.tmp
+*.tar.gz
+.DS_Store
+brclientd
+coverage.*

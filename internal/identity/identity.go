@@ -10,9 +10,7 @@ package identity
 import (
 	"context"
 	"errors"
-	"fmt"
 	"path/filepath"
-	"strings"
 
 	"github.com/companyzero/bisonrelay/client/clientdb"
 	"github.com/companyzero/bisonrelay/zkidentity"
@@ -71,20 +69,4 @@ func Existing(ctx context.Context, db *clientdb.DB) (*zkidentity.FullIdentity, b
 		return err
 	})
 	return id, found, err
-}
-
-// Create persists a new local identity built from nick / name.
-func Create(ctx context.Context, db *clientdb.DB, nick, name string) error {
-	nick = strings.TrimSpace(nick)
-	name = strings.TrimSpace(name)
-	if nick == "" {
-		return errors.New("nick is required")
-	}
-	id, err := zkidentity.New(name, nick)
-	if err != nil {
-		return fmt.Errorf("zkidentity.New: %w", err)
-	}
-	return db.Update(ctx, func(tx clientdb.ReadWriteTx) error {
-		return db.UpdateLocalID(tx, id)
-	})
 }

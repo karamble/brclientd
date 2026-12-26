@@ -17,9 +17,9 @@ request and response schemas.
 
 Bison Relay's stock RPC surface, served by the upstream
 [clientrpc](https://github.com/companyzero/bisonrelay/tree/master/clientrpc)
-package. Clients must present the client certificate (mTLS); set
-`clientrpc.issueclientcert=1` to have brclientd generate the
-`rpc-client.cert` / `rpc-client.key` pair on first run.
+package. Clients must present the client certificate (mTLS); brclientd always
+generates the CA, server, and `rpc-client.cert` / `rpc-client.key` pair on
+first run.
 
 Registered services:
 
@@ -118,6 +118,9 @@ certificate triplet. Returns JSON; errors use plain HTTP status codes.
 | `/messages/send` | send a private message |
 | `/history/pm` | paginated private message history |
 | `/history/pm/clear` | clear stored private message history |
+| `/unread` | unread peer message counts per contact and group chat |
+| `/unread/mark-read` | advance a contact or group chat's last-read timestamp |
+| `/msig/history` | replay logged multisig coordination frames for a contact |
 | `/files/send` | send a file to a user (multipart upload) |
 
 ### Group chats
@@ -165,6 +168,14 @@ certificate triplet. Returns JSON; errors use plain HTTP status codes.
 | `/pages/local/save` | save a local page |
 | `/pages/local/delete` | delete a local page |
 | `/pages/local/file` | raw bytes of a local page file |
+| `/pages/local/import-embed` | import a received chat image embed into locally hosted pages |
+
+### Docked resource providers
+
+| Route | Purpose |
+| ----- | ------- |
+| `/resources/requests` | NDJSON stream of inbound resource fetch requests for a docked service |
+| `/resources/fulfill` | deliver a docked service's reply to an in-flight resource fetch |
 
 ### Store
 
@@ -195,6 +206,9 @@ config file).
 | `/tip` | send a Lightning tip to a user |
 | `/payments/tips` | tip attempt history |
 | `/payments/tips/running` | in-flight tip attempts |
+| `/payments/invoice` | mint a Lightning invoice for a docked resource service |
+| `/payments/invoice/wait` | long-poll until a minted Lightning invoice settles or expires |
+| `/payments/invoice/status` | one-shot check whether a Lightning invoice has settled |
 | `/rates` | DCR exchange rates (zeros when the exchangeRates setting is off) |
 
 ### Stats
@@ -238,7 +252,8 @@ config file).
 
 | Route | Purpose |
 | ----- | ------- |
-| `/rtdt/sessions`, `/rtdt/sessions/...` | realtime (RTDT) sessions: list, create, invite, accept, decline, chat |
+| `/rtdt/invites` | list unanswered inbound realtime (RTDT) call invitations |
+| `/rtdt/sessions`, `/rtdt/sessions/...` | realtime (RTDT) sessions: list, create, invite, accept, decline, chat, audio |
 
 ## MCP client (port 8891)
 
