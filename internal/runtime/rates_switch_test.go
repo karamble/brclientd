@@ -95,12 +95,16 @@ func TestRatesOffAnswersZerosWithoutAskingKraken(t *testing.T) {
 		calls.Add(1)
 	}))
 	defer kraken.Close()
-	rateState.mu.Lock()
-	rateState.dcrUSD, rateState.source = 20, "kraken"
-	rateState.mu.Unlock()
-
 	s := &StatusServer{Outbound: kraken.Client()}
-	s.SetRatesSwitch(newRatesSwitch(context.Background(), func(context.Context) {}, func() {}))
+	s.rateState.mu.Lock()
+	s.rateState.dcrUSD, s.rateState.source = 20, "kraken"
+	s.rateState.mu.Unlock()
+	s.krakenRate.mu.Lock()
+	s.krakenRate.dcrUSD = 20
+	s.krakenRate.lastTry = time.Now()
+	s.krakenRate.mu.Unlock()
+
+	s.SetRatesSwitch(newRatesSwitch(context.Background(), func(context.Context) {}, s.ClearRatesCache))
 	rec := httptest.NewRecorder()
 	s.handleRates(rec, httptest.NewRequest(http.MethodGet, "/rates", nil))
 
@@ -115,11 +119,17 @@ func TestRatesOffAnswersZerosWithoutAskingKraken(t *testing.T) {
 	if rec.Code != http.StatusOK || out.DCRUSD != 0 || out.BTCUSD != 0 || out.Source != "" || calls.Load() != 0 {
 		t.Fatalf("status %d, %+v, %d outbound calls", rec.Code, out, calls.Load())
 	}
-	rateState.mu.Lock()
-	stale := rateState.dcrUSD
-	rateState.mu.Unlock()
+	s.rateState.mu.Lock()
+	stale := s.rateState.dcrUSD
+	s.rateState.mu.Unlock()
 	if stale != 0 {
 		t.Fatal("the last served price was kept")
+	}
+	s.krakenRate.mu.Lock()
+	staleKraken := s.krakenRate.dcrUSD
+	s.krakenRate.mu.Unlock()
+	if staleKraken != 0 {
+		t.Fatal("the cached kraken fallback price was kept")
 	}
 }
 
@@ -164,5 +174,43 @@ func TestKrakenFallbackRefusesPricesThatAreNotFiniteAndPositive(t *testing.T) {
 	}
 	if p, err := fetchKrakenDCRUSD(context.Background(), &http.Client{Transport: kraken("18.25")}); err != nil || p != 18.25 {
 		t.Fatalf("18.25 read as %v, %v", p, err)
+	}
+}
+
+func TestKrakenFallbackDoesNotRestorePricesAfterClearRatesCache(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	httpc := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		close(started)
+		<-release
+		body := `{"error":[],"result":{"DCRUSD":{"c":["18.25","1.0"]}}}`
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})}
+
+	s := &StatusServer{Outbound: httpc}
+	r := newRatesSwitch(context.Background(), func(ctx context.Context) { <-ctx.Done() }, s.ClearRatesCache)
+	r.Set(true)
+	s.SetRatesSwitch(r)
+
+	done := make(chan float64, 1)
+	go func() {
+		done <- s.krakenDCRUSD(context.Background(), httpc)
+	}()
+	<-started
+
+	// Disabling exchange rates while the Kraken request is in flight clears
+	// both caches; the returning fetch must not repopulate krakenRate.
+	r.Set(false)
+	close(release)
+
+	if got := <-done; got != 0 {
+		t.Fatalf("in-flight krakenDCRUSD returned %v after ClearRatesCache, want 0", got)
+	}
+	s.krakenRate.mu.Lock()
+	cached := s.krakenRate.dcrUSD
+	lastTry := s.krakenRate.lastTry
+	s.krakenRate.mu.Unlock()
+	if cached != 0 || !lastTry.IsZero() {
+		t.Fatalf("krakenRate repopulated after ClearRatesCache: dcrUSD=%v lastTry=%v", cached, lastTry)
 	}
 }

@@ -6,7 +6,9 @@ package runtime
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
@@ -31,11 +33,21 @@ import (
 )
 
 // buildBRDownloadTag renders the inline download-chip tag the dashboard parses
-// (mirrors the web buildDownloadTag: nick and name with ',' and '=' removed, a
-// plain integer size, no type), so a received file shows as the same clickable
-// chip in the chat history.
+// (mirrors the web buildDownloadTag: nick and name stripped of delimiter and
+// line-break characters so peer strings cannot break out of --download[...]--,
+// a plain integer size, no type), so a received file shows as the same
+// clickable chip in the chat history.
 func buildBRDownloadTag(nick, filename string, size uint64) string {
-	strip := strings.NewReplacer(",", "", "=", "").Replace
+	strip := strings.NewReplacer(
+		",", "",
+		"=", "",
+		"[", "",
+		"]", "",
+		"\r", "",
+		"\n", "",
+		"\u2028", "",
+		"\u2029", "",
+	).Replace
 	var parts []string
 	if nick != "" {
 		parts = append(parts, "nick="+strip(nick))
@@ -47,6 +59,66 @@ func buildBRDownloadTag(nick, filename string, size uint64) string {
 		parts = append(parts, fmt.Sprintf("size=%d", size))
 	}
 	return "--download[" + strings.Join(parts, ",") + "]--"
+}
+
+type paidShareInfo struct {
+	cost     uint64
+	filename string
+}
+
+const paidSharesCacheTTL = 30 * time.Second
+
+// paidSharesCache memoizes local paid shared files for a short window so the
+// per-chunk RMFTGetChunk observer does not glob and read every .filehash JSON
+// file from clientdb on every inbound chunk request.
+type paidSharesCache struct {
+	mu      sync.Mutex
+	entries map[string]paidShareInfo
+	loaded  time.Time
+}
+
+func newPaidSharesCache() *paidSharesCache {
+	return &paidSharesCache{}
+}
+
+func (p *paidSharesCache) Invalidate() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.loaded = time.Time{}
+	p.entries = nil
+	p.mu.Unlock()
+}
+
+func (p *paidSharesCache) lookup(c *client.Client, fid string) (paidShareInfo, bool) {
+	p.mu.Lock()
+	if !p.loaded.IsZero() && time.Since(p.loaded) < paidSharesCacheTTL {
+		info, ok := p.entries[fid]
+		p.mu.Unlock()
+		return info, ok
+	}
+	p.mu.Unlock()
+
+	files, err := c.ListLocalSharedFiles()
+	if err != nil {
+		return paidShareInfo{}, false
+	}
+	fresh := make(map[string]paidShareInfo)
+	for _, f := range files {
+		if f.Cost > 0 {
+			fresh[f.SF.FID.String()] = paidShareInfo{
+				cost:     f.Cost,
+				filename: f.SF.Filename,
+			}
+		}
+	}
+	p.mu.Lock()
+	p.entries = fresh
+	p.loaded = time.Now()
+	info, ok := fresh[fid]
+	p.mu.Unlock()
+	return info, ok
 }
 
 // BRClientCfg describes what runtime.Run needs to build a BR client.
@@ -83,6 +155,7 @@ type BRClientCfg struct {
 	DownloadCaps *downloadCapTracker
 	Notes        *notificationStore
 	Groups       *contactGroupsStore
+	PaidShares   *paidSharesCache
 	LogFn        func(subsys string) slog.Logger
 	IdentityChan <-chan *zkidentity.FullIdentity
 
@@ -331,38 +404,43 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 	// retry chunk requests.
 	var saleWarnMu sync.Mutex
 	saleWarned := make(map[string]time.Time)
+	paidShares := cfg.PaidShares
+	if paidShares == nil {
+		paidShares = newPaidSharesCache()
+	}
 	ntfns.Register(client.OnRMReceived(func(ru *client.RemoteUser, _ *rpc.RMHeader, p interface{}, _ time.Time) {
 		req, ok := p.(rpc.RMFTGetChunk)
 		if !ok || brc == nil || cfg.DcrlndPay == nil {
 			return
 		}
-		files, err := brc.ListLocalSharedFiles()
-		if err != nil {
-			return
-		}
-		var cost uint64
-		var filename string
-		found := false
-		for _, f := range files {
-			if f.SF.FID.String() == req.FileID {
-				cost = f.Cost
-				filename = f.SF.Filename
-				found = true
-				break
-			}
-		}
-		if !found || cost == 0 {
-			return
-		}
 		uid := ru.ID().String()
 		warnKey := uid + "/" + req.FileID
 		saleWarnMu.Lock()
-		last, warned := saleWarned[warnKey]
-		if warned && time.Since(last) < 10*time.Minute {
+		if last, warned := saleWarned[warnKey]; warned && time.Since(last) < 10*time.Minute {
 			saleWarnMu.Unlock()
 			return
 		}
-		saleWarned[warnKey] = time.Now()
+		saleWarnMu.Unlock()
+
+		info, ok := paidShares.lookup(brc, req.FileID)
+		if !ok || info.cost == 0 {
+			return
+		}
+		cost := info.cost
+		filename := info.filename
+
+		now := time.Now()
+		saleWarnMu.Lock()
+		if last, warned := saleWarned[warnKey]; warned && now.Sub(last) < 10*time.Minute {
+			saleWarnMu.Unlock()
+			return
+		}
+		for k, ts := range saleWarned {
+			if now.Sub(ts) >= 10*time.Minute {
+				delete(saleWarned, k)
+			}
+		}
+		saleWarned[warnKey] = now
 		saleWarnMu.Unlock()
 		bal, err := cfg.DcrlndPay.LNRPC().ChannelBalance(context.Background(), &lnrpc.ChannelBalanceRequest{})
 		if err != nil {
@@ -837,17 +915,10 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 		// cannot bloat the dashboard with an enormous list or huge field values.
 		const (
 			maxContentListFiles = 10000
-			maxContentNameLen   = 256
 			maxContentDescLen   = 1024
 		)
-		clamp := func(s string, n int) string {
-			if len(s) > n {
-				return s[:n]
-			}
-			return s
-		}
 		truncated := false
-		out := make([]map[string]any, 0, len(files))
+		out := make([]map[string]any, 0, min(len(files), maxContentListFiles))
 		for _, f := range files {
 			if len(out) >= maxContentListFiles {
 				truncated = true
@@ -871,7 +942,7 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 				"file_id":     f.FID.String(),
 				"filename":    sanitizeUploadName(f.Metadata.Filename),
 				"size":        f.Metadata.Size,
-				"description": clamp(f.Metadata.Description, maxContentDescLen),
+				"description": truncateRunes(f.Metadata.Description, maxContentDescLen),
 				"cost":        f.Metadata.Cost,
 				"downloaded":  f.DiskPath != "",
 				"on_disk":     onDisk,
@@ -892,27 +963,34 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 	}))
 
 	// OnPostsListReceived fires when a remote user replies to our
-	// ListUserPosts request with their post-list. We forward the list
-	// verbatim to subscribers; the dashboard's modal hydrates from this.
+	// ListUserPosts request with their post-list. We forward a bounded list
+	// to subscribers; the dashboard's modal hydrates from this.
 	ntfns.Register(client.OnPostsListReceived(func(ru *client.RemoteUser, postList rpc.RMListPostsReply) {
+		const maxPostsListEntries = 10000
 		uid := ru.ID()
 		nick := ru.Nick()
-		posts := make([]map[string]any, 0, len(postList.Posts))
+		truncated := false
+		posts := make([]map[string]any, 0, min(len(postList.Posts), maxPostsListEntries))
 		for _, p := range postList.Posts {
+			if len(posts) >= maxPostsListEntries {
+				truncated = true
+				break
+			}
 			posts = append(posts, map[string]any{
 				"id":        p.ID.String(),
-				"title":     p.Title,
+				"title":     truncateRunes(p.Title, feedTitleCap),
 				"timestamp": p.Timestamp,
 			})
 		}
-		nlog.Infof("Received %d posts from %s", len(posts), nick)
+		nlog.Infof("Received %d posts from %s (truncated=%v)", len(posts), nick, truncated)
 		if cfg.Notifs != nil {
 			cfg.Notifs.Publish(NotifEvent{
 				Type: "posts-list-received",
 				Payload: map[string]any{
-					"uid":   uid.String(),
-					"nick":  nick,
-					"posts": posts,
+					"uid":       uid.String(),
+					"nick":      nick,
+					"posts":     posts,
+					"truncated": truncated,
 				},
 			})
 		}
@@ -1200,6 +1278,7 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 		ntfns.Register(client.OnRTDTSessionDissolved(func(ru *client.RemoteUser, sessRV zkidentity.ShortID, peerID rpc.RTDTPeerID) {
 			cfg.Invites.Remove(sessRV.String())
 			cfg.CallCosts.End(sessRV.String())
+			cfg.AudioRouter.Forget(sessRV)
 			notifs.Publish(NotifEvent{
 				Type: "rtdt-dissolved",
 				Payload: map[string]any{
@@ -1212,6 +1291,7 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 		}))
 		ntfns.Register(client.OnRTDTRemovedFromSession(func(ru *client.RemoteUser, sessRV zkidentity.ShortID, reason string) {
 			cfg.CallCosts.End(sessRV.String())
+			cfg.AudioRouter.Forget(sessRV)
 			notifs.Publish(NotifEvent{
 				Type: "rtdt-removed",
 				Payload: map[string]any{
@@ -1613,12 +1693,20 @@ func startBRClient(cfg BRClientCfg) (*client.Client, error) {
 			}
 		},
 
-		// First-run trust-on-first-use: accept the server cert and trust
-		// future connections to honour the same identity. clientdb already
-		// stores ServerCertPair entries; the connKeeper layer compares
-		// against those on subsequent connects. Hardening (explicit
-		// confirmation + cert pinning rotation) is a follow-up.
-		CertConfirmer: func(_ context.Context, _ *tls.ConnectionState, _ *zkidentity.PublicIdentity) error {
+		// First-run trust-on-first-use: accept the server cert and log both
+		// the outer TLS fingerprint and inner server identity so any future
+		// cert/identity change is visible in daemon logs. Interactive approval
+		// / explicit pinning remains a follow-up for headless deployments.
+		CertConfirmer: func(_ context.Context, cs *tls.ConnectionState, spid *zkidentity.PublicIdentity) error {
+			var fp, spidStr string
+			if cs != nil && len(cs.PeerCertificates) > 0 {
+				sum := sha256.Sum256(cs.PeerCertificates[0].Raw)
+				fp = hex.EncodeToString(sum[:])
+			}
+			if spid != nil {
+				spidStr = spid.Identity.String()
+			}
+			nlog.Infof("Confirming relay server certificate: outer_tls_sha256=%s inner_id=%s", fp, spidStr)
 			return nil
 		},
 

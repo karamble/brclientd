@@ -38,14 +38,35 @@ func NewRTDTInviteStore() *RTDTInviteStore {
 	return &RTDTInviteStore{invites: make(map[string]RTDTInvite)}
 }
 
+const (
+	maxPendingRTDTInvites = 256
+	maxRTDTInviteDescLen  = 1024
+)
+
 // Add records an invitation, replacing any earlier one for the same session so
-// a re-sent invite does not show up twice.
+// a re-sent invite does not show up twice. Bounds stored invites and clamps
+// peer-supplied descriptions so repeated spam invites cannot grow memory
+// unboundedly.
 func (s *RTDTInviteStore) Add(inv RTDTInvite) {
 	if s == nil || inv.SessRV == "" {
 		return
 	}
+	inv.Description = truncateRunes(inv.Description, maxRTDTInviteDescLen)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.invites[inv.SessRV]; !exists && len(s.invites) >= maxPendingRTDTInvites {
+		var oldestKey string
+		var oldestMs int64
+		first := true
+		for k, v := range s.invites {
+			if first || v.ReceivedMs < oldestMs || (v.ReceivedMs == oldestMs && k < oldestKey) {
+				oldestKey, oldestMs, first = k, v.ReceivedMs, false
+			}
+		}
+		if oldestKey != "" {
+			delete(s.invites, oldestKey)
+		}
+	}
 	s.invites[inv.SessRV] = inv
 }
 
