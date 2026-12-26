@@ -341,3 +341,29 @@ func TestRenewReissuesServerCertWhenHostsChange(t *testing.T) {
 		t.Fatalf("second Renew with same hosts renewed %v, err %v", renewed, err)
 	}
 }
+
+func TestRenewForKeepsServerCertWhenOnlyAutomaticHostsChange(t *testing.T) {
+	now := time.Now()
+	tr := setAt(t, now)
+	serverBefore := read(t, tr.ServerCertPath)
+
+	hosts := []string{"localhost", "127.0.0.1", "another-container-id"}
+	if renewed, err := tr.RenewFor(hosts, nil, now); err != nil || renewed != nil {
+		t.Fatalf("renewed = %v, err = %v; want nothing", renewed, err)
+	}
+	if !bytes.Equal(serverBefore, read(t, tr.ServerCertPath)) {
+		t.Fatal("server cert changed for an automatic host name")
+	}
+
+	hosts = append(hosts, "node.lan")
+	renewed, err := tr.RenewFor(hosts, []string{"node.lan"}, now)
+	if err != nil || !reflect.DeepEqual(renewed, []string{"server"}) {
+		t.Fatalf("renewed = %v, err = %v; want [server]", renewed, err)
+	}
+	server := verifies(t, tr, tr.ServerCertPath, x509.ExtKeyUsageServerAuth)
+	for _, h := range hosts {
+		if err := server.VerifyHostname(h); err != nil {
+			t.Errorf("renewed server cert does not cover %q: %v", h, err)
+		}
+	}
+}

@@ -149,7 +149,7 @@ func ensureCerts(cfg *config.Config) (certgen.Triplet, error) {
 		}
 		return certs, nil
 	}
-	renewed, err := certs.Renew(certHosts(cfg), time.Now())
+	renewed, err := certs.RenewFor(certHosts(cfg), listenHosts(cfg), time.Now())
 	if err != nil {
 		return certs, fmt.Errorf("renew certs: %w", err)
 	}
@@ -160,39 +160,45 @@ func ensureCerts(cfg *config.Config) (certgen.Triplet, error) {
 }
 
 func certHosts(cfg *config.Config) []string {
-	seen := make(map[string]struct{})
-	var hosts []string
-	add := func(h string) {
-		h = strings.TrimSpace(h)
-		if h == "" || h == "0.0.0.0" || h == "::" {
-			return
-		}
-		if _, dup := seen[h]; dup {
-			return
-		}
-		seen[h] = struct{}{}
+	hosts := []string{"localhost", "127.0.0.1", "::1"}
+	if h, err := os.Hostname(); err == nil {
 		hosts = append(hosts, h)
 	}
-	add("localhost")
-	add("127.0.0.1")
-	add("::1")
-	if h, err := os.Hostname(); err == nil && h != "" {
-		add(h)
-	}
-	addListen := func(addr string) {
+	return uniqueHosts(append(hosts, listenHosts(cfg)...))
+}
+
+// listenHosts returns the hosts of the configured listen addresses. A server
+// certificate that lacks one of them is issued again; the automatic names in
+// certHosts never force that.
+func listenHosts(cfg *config.Config) []string {
+	var hosts []string
+	for _, addr := range append(append([]string{}, cfg.ClientRPC.Listen...), cfg.Status.Listen) {
 		addr = strings.TrimSpace(addr)
 		if addr == "" {
-			return
+			continue
 		}
 		host, _, err := net.SplitHostPort(addr)
 		if err != nil {
 			host = strings.Trim(addr, "[]")
 		}
-		add(host)
+		hosts = append(hosts, host)
 	}
-	for _, l := range cfg.ClientRPC.Listen {
-		addListen(l)
+	return uniqueHosts(hosts)
+}
+
+func uniqueHosts(in []string) []string {
+	seen := make(map[string]struct{})
+	var hosts []string
+	for _, h := range in {
+		h = strings.TrimSpace(h)
+		if h == "" || h == "0.0.0.0" || h == "::" {
+			continue
+		}
+		if _, dup := seen[h]; dup {
+			continue
+		}
+		seen[h] = struct{}{}
+		hosts = append(hosts, h)
 	}
-	addListen(cfg.Status.Listen)
 	return hosts
 }

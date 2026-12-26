@@ -133,6 +133,12 @@ func (t Triplet) generate(hosts []string, now time.Time) error {
 // without overwriting existing keys. Otherwise a due server or client
 // certificate is signed again by the existing CA.
 func (t Triplet) Renew(hosts []string, now time.Time) ([]string, error) {
+	return t.RenewFor(hosts, hosts, now)
+}
+
+// RenewFor is Renew with the hosts a kept server certificate must cover given
+// apart from the hosts a new one is issued for.
+func (t Triplet) RenewFor(hosts, required []string, now time.Time) ([]string, error) {
 	ca, caPriv, err := t.loadCA()
 	if err != nil {
 		if !errors.Is(err, errCAInvalid) && !errors.Is(err, os.ErrNotExist) {
@@ -151,16 +157,16 @@ func (t Triplet) Renew(hosts []string, now time.Time) ([]string, error) {
 	}
 	leaves := []struct {
 		name, commonName  string
-		hosts             []string
+		hosts, required   []string
 		eku               x509.ExtKeyUsage
 		certPath, keyPath string
 	}{
-		{"server", "brclientd", hosts, x509.ExtKeyUsageServerAuth, t.ServerCertPath, t.ServerKeyPath},
-		{"client", "brclientd-client", nil, x509.ExtKeyUsageClientAuth, t.ClientCertPath, t.ClientKeyPath},
+		{"server", "brclientd", hosts, required, x509.ExtKeyUsageServerAuth, t.ServerCertPath, t.ServerKeyPath},
+		{"client", "brclientd-client", nil, nil, x509.ExtKeyUsageClientAuth, t.ClientCertPath, t.ClientKeyPath},
 	}
 	var renewed []string
 	for _, l := range leaves {
-		if leafHolds(l.certPath, l.keyPath, ca, l.hosts, now) {
+		if leafHolds(l.certPath, l.keyPath, ca, l.required, now) {
 			continue
 		}
 		if err := signLeaf(ca, caPriv, l.commonName, l.hosts, l.eku, l.certPath, l.keyPath, now); err != nil {
