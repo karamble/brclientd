@@ -11,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
 )
 
 type tarEntrySpec struct {
@@ -176,7 +175,6 @@ func TestExtractEntryEnforcesSizeLimit(t *testing.T) {
 		t.Fatal("expected error when entry exceeds remaining restore byte budget")
 	}
 }
-
 
 func TestExtractRestoreClampsFileModesAndDataDir(t *testing.T) {
 	base := t.TempDir()
