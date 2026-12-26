@@ -35,7 +35,7 @@ func TestDispatchCallAudioReachesTheSessionsSink(t *testing.T) {
 	var rv zkidentity.ShortID
 	rv[0], rv[31] = 0xab, 0xcd
 	sink := &recordingSink{}
-	if prev, _ := router.Register(rv, sink); prev != nil {
+	if _, ok := router.RegisterIfAbsent(rv, sink); !ok {
 		t.Fatalf("a fresh router already had a sink registered")
 	}
 
@@ -62,7 +62,9 @@ func TestDispatchCallAudioIgnoresASessionWithNoRV(t *testing.T) {
 	router := NewRTDTAudioRouter(nil)
 	var zero zkidentity.ShortID
 	sink := &recordingSink{}
-	router.Register(zero, sink)
+	if _, ok := router.RegisterIfAbsent(zero, sink); !ok {
+		t.Fatalf("registering zero-RV sink failed")
+	}
 
 	dispatchCallAudio(router, nil, 0x11111111, []byte{0x01}, 20)
 

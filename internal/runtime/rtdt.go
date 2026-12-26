@@ -135,7 +135,7 @@ func (s *StatusServer) handleRTDTChat(w http.ResponseWriter, r *http.Request, rv
 	var req struct {
 		Message string `json:"message"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -277,7 +277,7 @@ func (s *StatusServer) handleRTDTCreate(w http.ResponseWriter, r *http.Request) 
 		Size        uint16 `json:"size"`
 		Description string `json:"description"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -302,7 +302,7 @@ func (s *StatusServer) handleRTDTCreateInstant(w http.ResponseWriter, r *http.Re
 	var req struct {
 		UIDs []string `json:"uids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -338,7 +338,7 @@ func (s *StatusServer) handleRTDTInvite(w http.ResponseWriter, r *http.Request, 
 		UIDs        []string `json:"uids"`
 		AsPublisher bool     `json:"as_publisher"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -375,7 +375,7 @@ func (s *StatusServer) handleRTDTAccept(w http.ResponseWriter, r *http.Request, 
 		Inviter     string `json:"inviter"`
 		AsPublisher bool   `json:"as_publisher"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -402,7 +402,7 @@ func (s *StatusServer) handleRTDTDecline(w http.ResponseWriter, r *http.Request,
 	var req struct {
 		Inviter string `json:"inviter"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -481,6 +481,7 @@ func (s *StatusServer) handleRTDTLeave(w http.ResponseWriter, r *http.Request, r
 		return
 	}
 	s.CallCosts.End(rv.String())
+	s.AudioRouter.Forget(rv)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -494,6 +495,7 @@ func (s *StatusServer) handleRTDTDissolve(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.CallCosts.End(rv.String())
+	s.AudioRouter.Forget(rv)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -506,7 +508,7 @@ func (s *StatusServer) handleRTDTKick(w http.ResponseWriter, r *http.Request, rv
 		PeerID     uint32 `json:"peer_id"`
 		BanSeconds int64  `json:"ban_seconds"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -527,7 +529,7 @@ func (s *StatusServer) handleRTDTRemove(w http.ResponseWriter, r *http.Request, 
 		UID    string `json:"uid"`
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}

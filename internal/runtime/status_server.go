@@ -28,6 +28,7 @@ import (
 	"github.com/companyzero/bisonrelay/zkidentity"
 	"github.com/decred/slog"
 	"github.com/karamble/brmcp/bridge"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/karamble/brclientd/internal/certgen"
 	"github.com/karamble/brclientd/internal/identity"
@@ -51,6 +52,7 @@ type StatusServer struct {
 	EmbedsRoot   string
 	PagesDir     string
 	DataDir      string
+	AppDataDir   string
 	Notifs       *notifBus
 	AudioRouter  *RTDTAudioRouter
 	Invites      *RTDTInviteStore
@@ -88,8 +90,30 @@ type StatusServer struct {
 	// transaction while it tars the whole data dir.
 	backupMu sync.Mutex
 
+	// blockedMu serializes blockedusers.json read-modify-write operations.
+	blockedMu sync.Mutex
+
 	// filterMu serializes filter ID allocation and storage in POST /filters.
 	filterMu sync.Mutex
+
+	// onSharedFilesChanged invalidates cached local paid-share metadata when
+	// /shared-files/add or /shared-files/remove mutates shared files.
+	onSharedFilesChanged func()
+
+	// invoiceAtoms caches decoded bolt11 invoice amounts (immutable), bounded
+	// to maxInvoiceAtomsCache entries with in-flight deduplication.
+	invoiceAtomsMu    sync.Mutex
+	invoiceAtomsCache map[string]int64
+	invoiceAtomsSF    singleflight.Group
+
+	// postBodyCache caches immutable ReadPost body projections for /posts/feed.
+	postBodyMu    sync.RWMutex
+	postBodyCache map[postCacheKey]cachedPostBody
+
+	// unreadCache caches per-chat unread counts keyed by log file stat +
+	// last-read mark + filter fingerprint.
+	unreadCacheMu sync.Mutex
+	unreadCache   map[chatRef]unreadCacheEntry
 
 	// remainOffline mirrors the last requested connection intent. BR has
 	// no getter for it (GoOnline/RemainOffline only feed the ConnKeeper),
@@ -114,6 +138,28 @@ type StatusServer struct {
 	stopMu   sync.Mutex
 	stopCh   chan struct{}
 	stopDone bool
+
+	// rateState holds the last rate this server returned and when that value
+	// last changed (see handleRates). Separate from krakenRate, which only
+	// throttles the Kraken HTTP fallback call.
+	rateState struct {
+		mu        sync.Mutex
+		gen       uint64
+		dcrUSD    float64
+		btcUSD    float64
+		source    string
+		updatedAt time.Time
+	}
+
+	// krakenRate caches the last Kraken DCR/USD price and attempt time so
+	// repeated /rates polls throttle upstream calls even on error.
+	krakenRate struct {
+		mu       sync.Mutex
+		gen      uint64
+		dcrUSD   float64
+		lastTry  time.Time
+		inFlight bool
+	}
 }
 
 func (s *StatusServer) stopping() <-chan struct{} {
@@ -137,6 +183,22 @@ func (s *StatusServer) signalStopping() {
 	s.stopMu.Unlock()
 }
 
+// ClearRatesCache resets served exchange-rate state and the Kraken fallback
+// cache (invoked when exchange rates are disabled via ratesSwitch). Bumping
+// gen prevents an in-flight fetch from repopulating either cache after clear.
+func (s *StatusServer) ClearRatesCache() {
+	s.rateState.mu.Lock()
+	s.rateState.gen++
+	s.rateState.dcrUSD, s.rateState.btcUSD, s.rateState.source, s.rateState.updatedAt = 0, 0, "", time.Time{}
+	s.rateState.mu.Unlock()
+
+	s.krakenRate.mu.Lock()
+	s.krakenRate.gen++
+	s.krakenRate.dcrUSD = 0
+	s.krakenRate.lastTry = time.Time{}
+	s.krakenRate.mu.Unlock()
+}
+
 // SetClient attaches a live *client.Client to the StatusServer once the BR
 // runtime has booted past the gates. /contacts returns 503 until this is
 // called.
@@ -154,8 +216,6 @@ func (s *StatusServer) SetStoreController(ctrl *storeController) {
 	s.storeCtrl = ctrl
 }
 
-// SetLNPay wires the dcrlnd payment client so /downloads can decode the
-// per-chunk invoices a paid download was bought with into a paid-amount total.
 // SetRatesSwitch wires the exchange-rate fetcher switch the exchangeRates
 // behavior setting drives.
 func (s *StatusServer) SetRatesSwitch(r *ratesSwitch) {
@@ -171,6 +231,9 @@ func (s *StatusServer) ratesOn() bool {
 	return s.rates != nil && s.rates.On()
 }
 
+// SetLNPay wires the dcrlnd payment client so /downloads can decode the
+// per-chunk invoices a paid download was bought with into a paid-amount total
+// and /payments/invoice* can mint and track Lightning invoices.
 func (s *StatusServer) SetLNPay(pc *client.DcrlnPaymentClient) {
 	s.lnPayMu.Lock()
 	defer s.lnPayMu.Unlock()
@@ -183,12 +246,7 @@ func (s *StatusServer) currentLNPay() *client.DcrlnPaymentClient {
 	return s.lnPay
 }
 
-// invoiceAtomsCache memoizes decoded bolt11 invoice amounts (invoices are
-// immutable) so /downloads does not re-hit dcrlnd for the same chunk invoices.
-var (
-	invoiceAtomsMu    sync.Mutex
-	invoiceAtomsCache = map[string]int64{}
-)
+const maxInvoiceAtomsCache = 4096
 
 // invoiceAtoms decodes a bolt11 invoice to its atom amount (cached). Returns 0
 // on any decode error so the list never fails on a single undecodable invoice.
@@ -196,21 +254,38 @@ func (s *StatusServer) invoiceAtoms(ctx context.Context, pc *client.DcrlnPayment
 	if invoice == "" {
 		return 0
 	}
-	invoiceAtomsMu.Lock()
-	a, ok := invoiceAtomsCache[invoice]
-	invoiceAtomsMu.Unlock()
-	if ok {
-		return a
+	s.invoiceAtomsMu.Lock()
+	if s.invoiceAtomsCache != nil {
+		if a, ok := s.invoiceAtomsCache[invoice]; ok {
+			s.invoiceAtomsMu.Unlock()
+			return a
+		}
 	}
-	dec, err := pc.DecodeInvoice(ctx, invoice)
+	s.invoiceAtomsMu.Unlock()
+
+	v, err, _ := s.invoiceAtomsSF.Do(invoice, func() (any, error) {
+		dec, err := pc.DecodeInvoice(ctx, invoice)
+		if err != nil {
+			return int64(0), err
+		}
+		atoms := dec.MAtoms / 1000
+		s.invoiceAtomsMu.Lock()
+		if s.invoiceAtomsCache == nil {
+			s.invoiceAtomsCache = make(map[string]int64)
+		} else if _, exists := s.invoiceAtomsCache[invoice]; !exists && len(s.invoiceAtomsCache) >= maxInvoiceAtomsCache {
+			for k := range s.invoiceAtomsCache {
+				delete(s.invoiceAtomsCache, k)
+				break
+			}
+		}
+		s.invoiceAtomsCache[invoice] = atoms
+		s.invoiceAtomsMu.Unlock()
+		return atoms, nil
+	})
 	if err != nil {
 		return 0
 	}
-	atoms := dec.MAtoms / 1000
-	invoiceAtomsMu.Lock()
-	invoiceAtomsCache[invoice] = atoms
-	invoiceAtomsMu.Unlock()
-	return atoms
+	return v.(int64)
 }
 
 func (s *StatusServer) currentStoreController() *storeController {
@@ -231,6 +306,9 @@ func (s *StatusServer) requestRestart() {
 
 // Run blocks until ctx is cancelled or the server fails.
 func (s *StatusServer) Run(ctx context.Context) error {
+	s.cleanupStaleBackupDirs()
+	s.cleanupStaleUploads()
+
 	tlsCfg, err := s.Certs.LoadServerTLSConfig()
 	if err != nil {
 		return fmt.Errorf("status: load tls config: %w", err)
@@ -501,6 +579,9 @@ func (s *StatusServer) handleContacts(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]contactEntry, 0, len(entries))
 	for _, e := range entries {
+		if e == nil || e.ID == nil {
+			continue
+		}
 		ce := contactEntry{
 			AddressBookEntry: e,
 			PostsSubscribed:  subscribed[e.ID.Identity],
@@ -534,7 +615,7 @@ func (s *StatusServer) handleRenameContact(w http.ResponseWriter, r *http.Reques
 		UID     string `json:"uid"`
 		NewNick string `json:"new_nick"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -585,7 +666,7 @@ func (s *StatusServer) handleContactGroups(w http.ResponseWriter, r *http.Reques
 			ID     string `json:"id"`
 			Name   string `json:"name"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 			http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -638,7 +719,7 @@ func (s *StatusServer) handleContactGroupsAssign(w http.ResponseWriter, r *http.
 		Group  string `json:"group"`
 		Pinned bool   `json:"pinned"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -669,7 +750,7 @@ func (s *StatusServer) handleContactGroupsSettings(w http.ResponseWriter, r *htt
 	var req struct {
 		AutoArchiveDays int `json:"auto_archive_days"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -720,7 +801,7 @@ func (s *StatusServer) handleKXResetAll(w http.ResponseWriter, r *http.Request) 
 		AgeDays int `json:"age_days"`
 	}
 	// An empty body selects the default age.
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	_ = decodeJSON(w, r, maxControlJSONBytes, &req)
 	if req.AgeDays < 0 {
 		http.Error(w, "age_days must not be negative", http.StatusBadRequest)
 		return
@@ -759,7 +840,10 @@ func (s *StatusServer) handleBlockContact(w http.ResponseWriter, r *http.Request
 		http.Error(w, "BR client not yet running", http.StatusServiceUnavailable)
 		return
 	}
-	if err := c.Block(uid); err != nil {
+	s.blockedMu.Lock()
+	err := c.Block(uid)
+	s.blockedMu.Unlock()
+	if err != nil {
 		http.Error(w, "block user: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -836,7 +920,7 @@ func (s *StatusServer) handleIgnoreContact(w http.ResponseWriter, r *http.Reques
 		UID    string `json:"uid"`
 		Ignore bool   `json:"ignore"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -887,30 +971,13 @@ func (s *StatusServer) readBlockedUsers() (map[string]time.Time, error) {
 }
 
 // writeBlockedUsers persists the block map with an atomic temp-file + rename so
-// a concurrent read never sees a partial file. The only racing writer is
-// client.Block; the immediate restart that follows an unblock keeps the window
-// small.
+// a concurrent read never sees a partial file.
 func (s *StatusServer) writeBlockedUsers(blocked map[string]time.Time) error {
 	b, err := json.Marshal(blocked)
 	if err != nil {
 		return err
 	}
-	path := s.blockedUsersPath()
-	tmp, err := os.CreateTemp(filepath.Dir(path), blockedUsersFile+".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(b); err != nil {
-		tmp.Close()
-		os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmpName)
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return atomicWriteFile(s.blockedUsersPath(), b, 0o600)
 }
 
 // handleBlockedContacts lists the locally blocked users. dcrpulse-original: BR
@@ -959,20 +1026,25 @@ func (s *StatusServer) handleUnblockContact(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	s.blockedMu.Lock()
 	blocked, err := s.readBlockedUsers()
 	if err != nil {
+		s.blockedMu.Unlock()
 		http.Error(w, "read blocked users: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	if _, found := blocked[uid.String()]; !found {
+		s.blockedMu.Unlock()
 		http.Error(w, "user is not blocked", http.StatusNotFound)
 		return
 	}
 	delete(blocked, uid.String())
 	if err := s.writeBlockedUsers(blocked); err != nil {
+		s.blockedMu.Unlock()
 		http.Error(w, "write blocked users: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.blockedMu.Unlock()
 	s.requestRestart()
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(struct {
@@ -1014,7 +1086,7 @@ func (s *StatusServer) handleSuggestKX(w http.ResponseWriter, r *http.Request) {
 		Invitee string `json:"invitee"`
 		Target  string `json:"target"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1051,7 +1123,7 @@ func (s *StatusServer) handleTransReset(w http.ResponseWriter, r *http.Request) 
 		Mediator string `json:"mediator"`
 		Target   string `json:"target"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1087,7 +1159,7 @@ func (s *StatusServer) handleAcceptSuggestion(w http.ResponseWriter, r *http.Req
 		Mediator string `json:"mediator"`
 		Target   string `json:"target"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1221,7 +1293,7 @@ func (s *StatusServer) handleFetchPost(w http.ResponseWriter, r *http.Request) {
 		UID string `json:"uid"`
 		PID string `json:"pid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1260,9 +1332,77 @@ func (s *StatusServer) handleFetchPost(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handlePostsFeed returns the local list of all posts (received from
-// subscribed users + ours). Lightweight summaries only — bodies are
-// fetched on demand via /posts/body.
+type postCacheKey struct {
+	author zkidentity.ShortID
+	pid    zkidentity.ShortID
+}
+
+type cachedPostBody struct {
+	title       string
+	description string
+	snippet     string
+	hasMore     bool
+	embeds      []feedEmbed
+	firstImage  *feedFirstImage
+	published   int64
+}
+
+const maxPostBodyCache = 2048
+
+// cachedReadPostProjection caches the immutable body-derived fields of a post
+// (title, description, snippet, embeds, firstImage, published) so repeated
+// /posts/feed polls do not re-read multi-megabyte inline embeds from disk or
+// re-run postEmbedRE across every post.
+func (s *StatusServer) cachedReadPostProjection(c *client.Client, author, pid zkidentity.ShortID) (cachedPostBody, bool) {
+	key := postCacheKey{author: author, pid: pid}
+	s.postBodyMu.RLock()
+	if s.postBodyCache != nil {
+		if proj, ok := s.postBodyCache[key]; ok {
+			s.postBodyMu.RUnlock()
+			return proj, true
+		}
+	}
+	s.postBodyMu.RUnlock()
+
+	pm, err := c.ReadPost(author, pid)
+	if err != nil {
+		return cachedPostBody{}, false
+	}
+	plain, embeds := stripEmbeds(pm.Attributes[rpc.RMPMain])
+	title := deriveTitle(pm.Attributes, plain)
+	if title == "" {
+		title = fallbackEmbedTitle(embeds)
+	}
+	snippet, hasMore := deriveSnippet(plain, feedSnippetCap)
+	var published int64
+	if tsStr := pm.Attributes[rpc.RMPTimestamp]; tsStr != "" {
+		if n, err := strconv.ParseInt(tsStr, 16, 64); err == nil {
+			published = n
+		}
+	}
+	proj := cachedPostBody{
+		title:       title,
+		description: cloneTruncateRunes(strings.TrimSpace(pm.Attributes[rpc.RMPDescription]), feedDescriptionCap),
+		snippet:     snippet,
+		hasMore:     hasMore,
+		embeds:      embeds,
+		firstImage:  firstImage(embeds),
+		published:   published,
+	}
+	s.postBodyMu.Lock()
+	if s.postBodyCache == nil {
+		s.postBodyCache = make(map[postCacheKey]cachedPostBody)
+	} else if _, exists := s.postBodyCache[key]; !exists && len(s.postBodyCache) >= maxPostBodyCache {
+		for k := range s.postBodyCache {
+			delete(s.postBodyCache, k)
+			break
+		}
+	}
+	s.postBodyCache[key] = proj
+	s.postBodyMu.Unlock()
+	return proj, true
+}
+
 // handlePostsFeed returns every post in the local feed enriched with all
 // locally derivable data: clean title/snippet (embed shortcodes stripped),
 // embed metadata (payload bytes served by /posts/embed-data), heart and
@@ -1287,6 +1427,7 @@ func (s *StatusServer) handlePostsFeed(w http.ResponseWriter, r *http.Request) {
 	myID := c.PublicID()
 	myIDStr := myID.String()
 	myNick := c.LocalNick()
+	nickCache := make(map[zkidentity.ShortID]string)
 	out := make([]feedPost, 0, len(posts))
 	for _, p := range posts {
 		row := feedPost{
@@ -1300,28 +1441,23 @@ func (s *StatusServer) handlePostsFeed(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.From != p.AuthorID {
 			row.Relayed = true
-			row.RelayerNick = c.UserLogNick(p.From)
+			nick, ok := nickCache[p.From]
+			if !ok {
+				nick = c.UserLogNick(p.From)
+				nickCache[p.From] = nick
+			}
+			row.RelayerNick = nick
 		}
 		// Posts are keyed by author in clientdb, so reads use AuthorID
 		// even when the post arrived through a relayer (From).
-		if pm, err := c.ReadPost(p.AuthorID, p.ID); err == nil {
-			plain, embeds := stripEmbeds(pm.Attributes[rpc.RMPMain])
-			row.Title = deriveTitle(pm.Attributes, plain)
-			if row.Title == "" {
-				row.Title = fallbackEmbedTitle(embeds)
-			}
-			row.Description = strings.TrimSpace(pm.Attributes[rpc.RMPDescription])
-			row.Snippet, row.HasMore = deriveSnippet(plain, feedSnippetCap)
-			row.Embeds = embeds
-			row.FirstImage = firstImage(embeds)
-			// The author's true publish time rides in the post metadata as a
-			// hex timestamp; Date stays the local ModTime so new activity keeps
-			// bumping posts up the feed.
-			if tsStr := pm.Attributes[rpc.RMPTimestamp]; tsStr != "" {
-				if n, err := strconv.ParseInt(tsStr, 16, 64); err == nil {
-					row.Published = n
-				}
-			}
+		if proj, ok := s.cachedReadPostProjection(c, p.AuthorID, p.ID); ok {
+			row.Title = proj.title
+			row.Description = proj.description
+			row.Snippet = proj.snippet
+			row.HasMore = proj.hasMore
+			row.Embeds = proj.embeds
+			row.FirstImage = proj.firstImage
+			row.Published = proj.published
 		}
 		if updates, err := c.ListPostStatusUpdates(p.AuthorID, p.ID); err == nil {
 			row.HeartsCount, row.HeartedByMe, row.HeartedBy = aggregateHearts(updates, myIDStr)
@@ -1453,6 +1589,7 @@ func (s *StatusServer) handleSharedFileAdd(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "upload directory not configured", http.StatusInternalServerError)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartUploadBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		http.Error(w, "parse multipart: "+err.Error(), http.StatusBadRequest)
 		return
@@ -1510,6 +1647,9 @@ func (s *StatusServer) handleSharedFileAdd(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "share file: "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	if s.onSharedFilesChanged != nil {
+		s.onSharedFilesChanged()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"fid":      sf.FID.String(),
@@ -1536,7 +1676,7 @@ func (s *StatusServer) handleSharedFileRemove(w http.ResponseWriter, r *http.Req
 		FID       string `json:"fid"`
 		TargetUID string `json:"target_uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1557,6 +1697,9 @@ func (s *StatusServer) handleSharedFileRemove(w http.ResponseWriter, r *http.Req
 	if err := c.UnshareFile(fid, targetUID); err != nil {
 		http.Error(w, "unshare file: "+err.Error(), http.StatusBadGateway)
 		return
+	}
+	if s.onSharedFilesChanged != nil {
+		s.onSharedFilesChanged()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1675,7 +1818,7 @@ func (s *StatusServer) handleDownloadCancel(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		FID string `json:"fid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1689,6 +1832,67 @@ func (s *StatusServer) handleDownloadCancel(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// resolveDownloadRel matches a completed download by FID (+ optional UID) and
+// verifies its recorded DiskPath lives strictly inside DownloadsRoot, returning
+// the downloads root, slash-separated relative path inside it, and sanitized
+// filename. Shared by handleDownloadDelete and handleContentFile so both
+// enforce identical containment via os.OpenRoot.
+func resolveDownloadRel(downloads []clientdb.FileDownload, dataDir, fidStr, uidStr string) (downloadsRoot, relPath, filename string, found bool, err error) {
+	downloadsRoot = filepath.Clean(identity.PathsIn(dataDir).DownloadsRoot)
+	type candidate struct {
+		rel      string
+		filename string
+		err      error
+	}
+	var fallback *candidate
+	for _, d := range downloads {
+		if d.FID.String() != fidStr {
+			continue
+		}
+		if uidStr != "" && d.UID.String() != uidStr {
+			continue
+		}
+		if d.DiskPath == "" {
+			continue
+		}
+		var fname string
+		if d.Metadata != nil {
+			fname = sanitizeUploadName(d.Metadata.Filename)
+		}
+		clean := filepath.Clean(d.DiskPath)
+		rel, rerr := filepath.Rel(downloadsRoot, clean)
+		if rerr != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			if fallback == nil {
+				fallback = &candidate{filename: fname, err: errors.New("path outside downloads directory")}
+			}
+			continue
+		}
+		slashRel := filepath.ToSlash(rel)
+		if uidStr != "" {
+			return downloadsRoot, slashRel, fname, true, nil
+		}
+		// When uid is omitted, prefer a matching download whose file still
+		// exists on disk over a stale row left behind after /downloads/delete.
+		if root, oerr := os.OpenRoot(downloadsRoot); oerr == nil {
+			_, lerr := root.Lstat(slashRel)
+			_ = root.Close()
+			if lerr == nil {
+				return downloadsRoot, slashRel, fname, true, nil
+			}
+		}
+		if fallback == nil {
+			fallback = &candidate{rel: slashRel, filename: fname}
+		}
+	}
+	if fallback != nil {
+		if fallback.err != nil {
+			return "", "", "", true, fallback.err
+		}
+		return downloadsRoot, fallback.rel, fallback.filename, true, nil
+	}
+	return "", "", "", false, nil
 }
 
 // handleDownloadDelete removes a completed download's file from disk (received
@@ -1712,7 +1916,7 @@ func (s *StatusServer) handleDownloadDelete(w http.ResponseWriter, r *http.Reque
 		FID string `json:"fid"`
 		UID string `json:"uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1727,32 +1931,26 @@ func (s *StatusServer) handleDownloadDelete(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "list downloads: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// Resolve the on-disk path the SAME way handleContentFile does: by matching
-	// the recorded download, never from request input.
-	var diskPath string
-	for _, d := range downloads {
-		if d.FID.String() != fidStr {
-			continue
-		}
-		if uidStr != "" && d.UID.String() != uidStr {
-			continue
-		}
-		diskPath = d.DiskPath
-		break
-	}
-	if diskPath == "" {
+	downloadsRoot, rel, _, found, err := resolveDownloadRel(downloads, s.DataDir, fidStr, uidStr)
+	if !found {
 		http.Error(w, "no completed download for that file", http.StatusNotFound)
 		return
 	}
-	// Defense in depth: even though DiskPath is brclientd's own value, require it
-	// to live strictly inside the downloads root before removing anything.
-	root := filepath.Clean(identity.PathsIn(s.DataDir).DownloadsRoot)
-	clean := filepath.Clean(diskPath)
-	if clean == root || !strings.HasPrefix(clean, root+string(filepath.Separator)) {
+	if err != nil {
 		http.Error(w, "refusing to delete outside the downloads directory", http.StatusForbidden)
 		return
 	}
-	if err := os.Remove(clean); err != nil && !os.IsNotExist(err) {
+	root, err := os.OpenRoot(downloadsRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.Error(w, "open downloads dir: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer root.Close()
+	if err := root.Remove(rel); err != nil && !os.IsNotExist(err) {
 		http.Error(w, "delete file: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -1777,7 +1975,7 @@ func (s *StatusServer) handleContentGet(w http.ResponseWriter, r *http.Request) 
 		FID          string `json:"fid"`
 		MaxCostAtoms uint64 `json:"max_cost_atoms"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -1809,8 +2007,9 @@ func (s *StatusServer) handleContentGet(w http.ResponseWriter, r *http.Request) 
 // handleContentFile streams the bytes of a fully-downloaded shared file so the
 // dashboard can display it inline (image) or offer it as a download. Query:
 // fid (required), uid (optional, disambiguates the same file from two peers).
-// The path always comes from the matching download record's DiskPath, never
-// from the request, and only completed downloads (DiskPath set) are served.
+// The path always comes from the matching download record's DiskPath, verified
+// strictly inside DownloadsRoot via os.OpenRoot, and only completed regular
+// downloads are served.
 func (s *StatusServer) handleContentFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1832,42 +2031,116 @@ func (s *StatusServer) handleContentFile(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "list downloads: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	var diskPath, filename string
-	for _, d := range downloads {
-		if d.FID.String() != fidStr {
-			continue
-		}
-		if uidStr != "" && d.UID.String() != uidStr {
-			continue
-		}
-		diskPath = d.DiskPath
-		if d.Metadata != nil {
-			// The filename is peer-supplied; run it through the same allowlist as
-			// uploads before using it in the Content-Disposition header.
-			filename = sanitizeUploadName(d.Metadata.Filename)
-		}
-		break
-	}
-	if diskPath == "" {
+	downloadsRoot, rel, filename, found, err := resolveDownloadRel(downloads, s.DataDir, fidStr, uidStr)
+	if !found {
 		http.Error(w, "file not downloaded yet", http.StatusNotFound)
 		return
 	}
-	f, err := os.Open(diskPath)
+	if err != nil {
+		http.Error(w, "refusing to read outside the downloads directory", http.StatusForbidden)
+		return
+	}
+	root, err := os.OpenRoot(downloadsRoot)
+	if err != nil {
+		http.Error(w, "open downloads dir: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer root.Close()
+	fi, err := root.Lstat(rel)
+	if err != nil {
+		if os.IsNotExist(err) {
+			http.Error(w, "file not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "stat file: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		http.Error(w, "download target is not a regular file", http.StatusForbidden)
+		return
+	}
+	f, err := root.Open(rel)
 	if err != nil {
 		http.Error(w, "open file: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer f.Close()
+	serveDownloadFile(w, r, f, fi.ModTime(), filename)
+}
+
+func serveDownloadFile(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, modTime time.Time, filename string) {
+	var head [512]byte
+	n, rerr := io.ReadFull(f, head[:])
+	if rerr != nil && !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+		http.Error(w, "read file: "+rerr.Error(), http.StatusInternalServerError)
+		return
+	}
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		http.Error(w, "seek file: "+serr.Error(), http.StatusInternalServerError)
+		return
+	}
+	detected := http.DetectContentType(head[:n])
+	ctype := "application/octet-stream"
+	disp := "attachment"
+	if safeInlineEmbedMIMEs[detected] {
+		ctype = detected
+		disp = "inline"
+	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Type", ctype)
 	if filename != "" {
-		w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", filename))
+		w.Header().Set("Content-Disposition", fmt.Sprintf("%s; filename=%q", disp, filename))
+	} else if disp == "attachment" {
+		w.Header().Set("Content-Disposition", "attachment")
 	}
-	var modtime time.Time
-	if info, err := f.Stat(); err == nil {
-		modtime = info.ModTime()
+	// Content-Type is already set explicitly above so ServeContent will not
+	// override it from filename's extension (e.g. .html/.svg), while still
+	// providing range requests and streaming for large files.
+	http.ServeContent(w, r, filename, modTime, f)
+}
+
+const backupTempPrefix = "brclientd-backup-"
+
+// backupTempDirParent picks a disk-backed directory outside DataDir for
+// temporary backup tarballs, avoiding RAM-backed /tmp tmpfs exhaustion when
+// possible. Falls back to "" (os.TempDir) if neither AppDataDir nor the parent
+// of DataDir is usable.
+func backupTempDirParent(appDataDir, dataDir string) string {
+	dataClean := filepath.Clean(dataDir)
+	isOutsideData := func(dir string) bool {
+		if dir == "" {
+			return false
+		}
+		dirClean := filepath.Clean(dir)
+		return dirClean != dataClean && !strings.HasPrefix(dirClean, dataClean+string(filepath.Separator))
 	}
-	// ServeContent sniffs the content type (by extension then bytes) and
-	// supports range requests for large files.
-	http.ServeContent(w, r, filename, modtime, f)
+	if isOutsideData(appDataDir) {
+		return filepath.Clean(appDataDir)
+	}
+	parent := filepath.Dir(dataClean)
+	if isOutsideData(parent) {
+		return parent
+	}
+	return ""
+}
+
+// cleanupStaleBackupDirs removes orphaned brclientd-backup-* directories left
+// behind by an abrupt crash or kill during /backup.
+func (s *StatusServer) cleanupStaleBackupDirs() {
+	parent := backupTempDirParent(s.AppDataDir, s.DataDir)
+	if parent == "" {
+		return
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() && strings.HasPrefix(e.Name(), backupTempPrefix) {
+			_ = os.RemoveAll(filepath.Join(parent, e.Name()))
+		}
+	}
 }
 
 // handleBackup streams a full-state backup tarball produced by BR's
@@ -1896,7 +2169,16 @@ func (s *StatusServer) handleBackup(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.backupMu.Unlock()
 
-	tmpDir, err := os.MkdirTemp("", "brclientd-backup-")
+	var tmpDir string
+	var err error
+	if parent := backupTempDirParent(s.AppDataDir, s.DataDir); parent != "" {
+		tmpDir, err = os.MkdirTemp(parent, backupTempPrefix)
+	} else {
+		err = errors.New("no disk-backed backup parent")
+	}
+	if err != nil {
+		tmpDir, err = os.MkdirTemp("", backupTempPrefix)
+	}
 	if err != nil {
 		http.Error(w, "create temp dir: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -1937,9 +2219,7 @@ func (s *StatusServer) handleRates(w http.ResponseWriter, r *http.Request) {
 	}
 	// Exchange rates turned off: no price, and no Kraken fallback either.
 	if !s.ratesOn() {
-		rateState.mu.Lock()
-		rateState.dcrUSD, rateState.btcUSD, rateState.source, rateState.updatedAt = 0, 0, "", time.Time{}
-		rateState.mu.Unlock()
+		s.ClearRatesCache()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(struct {
 			DCRUSD float64 `json:"dcr_usd"`
@@ -1953,11 +2233,15 @@ func (s *StatusServer) handleRates(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "BR client not yet running", http.StatusServiceUnavailable)
 		return
 	}
+	s.rateState.mu.Lock()
+	rateGen := s.rateState.gen
+	s.rateState.mu.Unlock()
+
 	dcrUSD, btcUSD := c.Rates().Get()
 	source := "bisonrelay"
 	if dcrUSD <= 0 {
 		source = ""
-		if kd := krakenDCRUSD(r.Context(), s.outbound()); kd > 0 {
+		if kd := s.krakenDCRUSD(r.Context(), s.outbound()); kd > 0 {
 			dcrUSD, btcUSD, source = kd, 0, "kraken"
 		}
 	}
@@ -1967,35 +2251,24 @@ func (s *StatusServer) handleRates(w http.ResponseWriter, r *http.Request) {
 	// are down then stays visibly stale rather than looking freshly refreshed.
 	// When no source has a rate we keep serving the last-known value + its old
 	// timestamp so the consumer can still tell how stale it is.
-	rateState.mu.Lock()
-	if dcrUSD > 0 && (dcrUSD != rateState.dcrUSD || btcUSD != rateState.btcUSD || source != rateState.source) {
-		rateState.dcrUSD, rateState.btcUSD, rateState.source = dcrUSD, btcUSD, source
-		rateState.updatedAt = time.Now()
+	s.rateState.mu.Lock()
+	if s.rateState.gen == rateGen && dcrUSD > 0 && (dcrUSD != s.rateState.dcrUSD || btcUSD != s.rateState.btcUSD || source != s.rateState.source) {
+		s.rateState.dcrUSD, s.rateState.btcUSD, s.rateState.source = dcrUSD, btcUSD, source
+		s.rateState.updatedAt = time.Now()
 	}
 	out := struct {
 		DCRUSD    float64 `json:"dcr_usd"`
 		BTCUSD    float64 `json:"btc_usd"`
 		Source    string  `json:"source"`
 		UpdatedAt string  `json:"updated_at"`
-	}{DCRUSD: rateState.dcrUSD, BTCUSD: rateState.btcUSD, Source: rateState.source}
-	if !rateState.updatedAt.IsZero() {
-		out.UpdatedAt = rateState.updatedAt.UTC().Format(time.RFC3339)
+	}{DCRUSD: s.rateState.dcrUSD, BTCUSD: s.rateState.btcUSD, Source: s.rateState.source}
+	if !s.rateState.updatedAt.IsZero() {
+		out.UpdatedAt = s.rateState.updatedAt.UTC().Format(time.RFC3339)
 	}
-	rateState.mu.Unlock()
+	s.rateState.mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(out)
-}
-
-// rateState holds the last rate brclientd served and the time that value last
-// changed (see handleRates). Separate from krakenRate, which only throttles
-// the Kraken HTTP call.
-var rateState struct {
-	mu        sync.Mutex
-	dcrUSD    float64
-	btcUSD    float64
-	source    string
-	updatedAt time.Time
 }
 
 // handleStoreMode reports (GET) or switches (POST) this node's resource-hosting
@@ -2429,30 +2702,40 @@ func (s *StatusServer) handleStoreOrderComment(w http.ResponseWriter, r *http.Re
 // source stays down.
 const krakenMinInterval = 10 * time.Minute
 
-// krakenRate caches the last Kraken DCR/USD price and the time of the last
-// attempt (success or failure) so the throttle holds even when Kraken errors.
-var krakenRate struct {
-	mu      sync.Mutex
-	dcrUSD  float64
-	lastTry time.Time
-}
-
 // krakenDCRUSD returns a DCR/USD price from Kraken, fetching at most once per
 // krakenMinInterval and otherwise returning the cached value (0 if never
-// fetched). Only called when BR has no rate of its own.
-func krakenDCRUSD(ctx context.Context, httpc *http.Client) float64 {
-	krakenRate.mu.Lock()
-	defer krakenRate.mu.Unlock()
-	if !krakenRate.lastTry.IsZero() && time.Since(krakenRate.lastTry) < krakenMinInterval {
-		return krakenRate.dcrUSD
+// fetched). Releases s.krakenRate.mu during the outbound HTTP call so concurrent
+// /rates polls immediately receive the cached value without blocking. Only
+// called when BR has no rate of its own.
+func (s *StatusServer) krakenDCRUSD(ctx context.Context, httpc *http.Client) float64 {
+	s.krakenRate.mu.Lock()
+	if s.krakenRate.inFlight || (!s.krakenRate.lastTry.IsZero() && time.Since(s.krakenRate.lastTry) < krakenMinInterval) {
+		cached := s.krakenRate.dcrUSD
+		s.krakenRate.mu.Unlock()
+		return cached
 	}
-	krakenRate.lastTry = time.Now()
+	gen := s.krakenRate.gen
+	s.krakenRate.inFlight = true
+	s.krakenRate.mu.Unlock()
+
 	price, err := fetchKrakenDCRUSD(ctx, httpc)
-	if err != nil {
-		// Keep any earlier value; the throttle prevents an immediate retry.
-		return krakenRate.dcrUSD
+
+	s.krakenRate.mu.Lock()
+	defer s.krakenRate.mu.Unlock()
+	s.krakenRate.inFlight = false
+	if s.krakenRate.gen != gen {
+		return 0
 	}
-	krakenRate.dcrUSD = price
+	if err != nil {
+		// Only throttle after a real upstream failure, not when the caller's
+		// own request context was cancelled.
+		if ctx.Err() == nil {
+			s.krakenRate.lastTry = time.Now()
+		}
+		return s.krakenRate.dcrUSD
+	}
+	s.krakenRate.lastTry = time.Now()
+	s.krakenRate.dcrUSD = price
 	return price
 }
 
@@ -2515,7 +2798,7 @@ func (s *StatusServer) handlePostsNew(w http.ResponseWriter, r *http.Request) {
 		Post  string `json:"post"`
 		Descr string `json:"descr"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2665,7 +2948,7 @@ func (s *StatusServer) handlePostComment(w http.ResponseWriter, r *http.Request)
 		Comment string `json:"comment"`
 		Parent  string `json:"parent"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2750,51 +3033,16 @@ func (s *StatusServer) handlePostHearts(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "list status updates: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// Updates are time-ordered, so the last RMPSHeart status per user is
-	// their current toggle state (1 adds, 0 removes; rpc.routedrpc.go).
-	type heartState struct {
-		mode string
-		nick string
-	}
-	last := make(map[string]heartState)
-	order := make([]string, 0, len(updates))
-	for _, u := range updates {
-		if u.Attributes == nil {
-			continue
-		}
-		mode, ok := u.Attributes[rpc.RMPSHeart]
-		if !ok || (mode != rpc.RMPSHeartYes && mode != rpc.RMPSHeartNo) {
-			continue
-		}
-		from := u.Attributes[rpc.RMPStatusFrom]
-		if _, seen := last[from]; !seen {
-			order = append(order, from)
-		}
-		last[from] = heartState{mode: mode, nick: u.Attributes[rpc.RMPFromNick]}
-	}
-	type heartRow struct {
-		User string `json:"user"`
-		Nick string `json:"nick"`
-	}
-	myID := c.PublicID().String()
-	hearts := make([]heartRow, 0, len(order))
-	heartedByMe := false
-	for _, from := range order {
-		st := last[from]
-		if st.mode != rpc.RMPSHeartYes {
-			continue
-		}
-		if from == myID {
-			heartedByMe = true
-		}
-		hearts = append(hearts, heartRow{User: from, Nick: st.nick})
+	count, heartedByMe, hearts := aggregateHearts(updates, c.PublicID().String())
+	if hearts == nil {
+		hearts = []feedHeart{}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(struct {
-		Count       int        `json:"count"`
-		HeartedByMe bool       `json:"hearted_by_me"`
-		Hearts      []heartRow `json:"hearts"`
-	}{Count: len(hearts), HeartedByMe: heartedByMe, Hearts: hearts})
+		Count       int         `json:"count"`
+		HeartedByMe bool        `json:"hearted_by_me"`
+		Hearts      []feedHeart `json:"hearts"`
+	}{Count: count, HeartedByMe: heartedByMe, Hearts: hearts})
 }
 
 // handlePostHeart toggles the local identity's heart on a remote post.
@@ -2815,7 +3063,7 @@ func (s *StatusServer) handlePostHeart(w http.ResponseWriter, r *http.Request) {
 		PID   string `json:"pid"`
 		Heart bool   `json:"heart"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2907,7 +3155,7 @@ func (s *StatusServer) handlePostRelay(w http.ResponseWriter, r *http.Request) {
 		PID   string `json:"pid"`
 		ToUID string `json:"to_uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -2975,6 +3223,7 @@ func (s *StatusServer) handlePostCommentReceiveReceipts(w http.ResponseWriter, r
 		ClientTime int64  `json:"client_time"`
 	}
 	out := make(map[string][]receipt)
+	nickCache := make(map[zkidentity.ShortID]string)
 	for _, u := range updates {
 		if u.Attributes[rpc.RMPSComment] == "" {
 			continue
@@ -2991,9 +3240,14 @@ func (s *StatusServer) handlePostCommentReceiveReceipts(w http.ResponseWriter, r
 			if rr == nil {
 				continue
 			}
+			nick, ok := nickCache[rr.User]
+			if !ok {
+				nick = c.UserLogNick(rr.User)
+				nickCache[rr.User] = nick
+			}
 			list = append(list, receipt{
 				User:       rr.User.String(),
-				Nick:       c.UserLogNick(rr.User),
+				Nick:       nick,
 				ServerTime: rr.ServerTime,
 				ClientTime: rr.ClientTime,
 			})
@@ -3164,7 +3418,7 @@ func (s *StatusServer) handleDeleteNotification(w http.ResponseWriter, r *http.R
 	var req struct {
 		ID int64 `json:"id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -3218,9 +3472,12 @@ func (s *StatusServer) handleNotifications(w http.ResponseWriter, r *http.Reques
 	defer keepalive.Stop()
 	enc := json.NewEncoder(w)
 	ctx := r.Context()
+	stop := s.stopping()
 	for {
 		select {
 		case <-ctx.Done():
+			return
+		case <-stop:
 			return
 		case <-keepalive.C:
 			if err := enc.Encode(NotifEvent{Type: "keepalive", Timestamp: time.Now()}); err != nil {
@@ -3264,7 +3521,7 @@ func (s *StatusServer) decodeUIDOnlyBody(w http.ResponseWriter, r *http.Request)
 	var req struct {
 		UID string `json:"uid"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return zero, false
 	}
@@ -3294,7 +3551,7 @@ func (s *StatusServer) handleRedeemPaidInvite(w http.ResponseWriter, r *http.Req
 	var req struct {
 		Key string `json:"key"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -3325,9 +3582,9 @@ func (s *StatusServer) handleRedeemPaidInvite(w http.ResponseWriter, r *http.Req
 
 // handleSendFile accepts a multipart upload (fields: user, file) and hands
 // the file off to BR's file-transfer subsystem via c.SendFile. The uploaded
-// bytes are persisted under UploadDir; BR's send queue references that path
-// for the lifetime of the transfer (chunks are read on demand), so we keep
-// the file in place rather than auto-deleting after the call returns.
+// bytes are staged temporarily under UploadDir while c.SendFile transfers all
+// chunks to the relay, and the staged file is removed once c.SendFile returns
+// on both success and error.
 func (s *StatusServer) handleSendFile(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -3343,6 +3600,7 @@ func (s *StatusServer) handleSendFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxMultipartUploadBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		http.Error(w, "parse multipart: "+err.Error(), http.StatusBadRequest)
 		return
@@ -3432,9 +3690,6 @@ func (s *StatusServer) handleSendFile(w http.ResponseWriter, r *http.Request) {
 
 func sanitizeUploadName(name string) string {
 	name = filepath.Base(strings.TrimSpace(name))
-	if name == "" || name == "." || name == ".." {
-		return ""
-	}
 	out := make([]rune, 0, len(name))
 	for _, r := range name {
 		switch {
@@ -3444,29 +3699,47 @@ func sanitizeUploadName(name string) string {
 			out = append(out, r)
 		}
 	}
-	if len(out) == 0 {
-		return ""
-	}
 	if len(out) > 200 {
 		out = out[:200]
 	}
-	return string(out)
+	cleaned := strings.TrimSpace(string(out))
+	if cleaned == "" || cleaned == "." || cleaned == ".." {
+		return ""
+	}
+	return cleaned
 }
 
 func storeUpload(dir, name string, src io.Reader) (string, error) {
 	candidate := filepath.Join(dir, name)
-	if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
-		return writeUpload(candidate, src)
+	if p, err := writeUpload(candidate, src); err == nil || !errors.Is(err, os.ErrExist) {
+		return p, err
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
 	for i := 1; i < 1000; i++ {
 		c := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
-		if _, err := os.Stat(c); errors.Is(err, os.ErrNotExist) {
-			return writeUpload(c, src)
+		if p, err := writeUpload(c, src); err == nil || !errors.Is(err, os.ErrExist) {
+			return p, err
 		}
 	}
 	return "", errors.New("could not find a free upload filename")
+}
+
+// cleanupStaleUploads removes orphaned staged upload files left behind in
+// UploadDir by an abrupt crash or kill during /files/send or /shared-files/add.
+// Safe to run once at StatusServer.Run startup before SetClient attaches a live
+// client (no upload endpoint can execute while currentClient() == nil).
+func (s *StatusServer) cleanupStaleUploads() {
+	if s.UploadDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(s.UploadDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(s.UploadDir, e.Name()))
+	}
 }
 
 func writeUpload(path string, src io.Reader) (string, error) {
@@ -3474,8 +3747,12 @@ func writeUpload(path string, src io.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
 	if _, err := io.Copy(f, src); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
 		_ = os.Remove(path)
 		return "", err
 	}
@@ -3906,22 +4183,9 @@ func (s *StatusServer) handleStatsPosts(w http.ResponseWriter, r *http.Request) 
 			LastStatusTS: p.LastStatusTS,
 		}
 		updates, _ := c.ListPostStatusUpdates(myID, p.ID)
+		row.Hearts, _, _ = aggregateHearts(updates, myID.String())
 		for _, u := range updates {
-			if u.Attributes == nil {
-				continue
-			}
-			// Heart toggles: "1" adds, "0" removes. Comments: any non-empty
-			// body counts. Same semantics rpc.routedrpc.go uses on the
-			// hash side (see HasContent at routedrpc.go:1332).
-			switch u.Attributes[rpc.RMPSHeart] {
-			case rpc.RMPSHeartYes:
-				row.Hearts++
-			case rpc.RMPSHeartNo:
-				if row.Hearts > 0 {
-					row.Hearts--
-				}
-			}
-			if u.Attributes[rpc.RMPSComment] != "" {
+			if u.Attributes != nil && u.Attributes[rpc.RMPSComment] != "" {
 				row.Comments++
 			}
 		}

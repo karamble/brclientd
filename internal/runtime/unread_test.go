@@ -28,6 +28,8 @@ func peerLine(msg string, ts time.Time) clientdb.PMLogEntry {
 	return clientdb.PMLogEntry{From: "bob", Message: msg, Timestamp: ts.Unix()}
 }
 
+func allowAllMessages(string) bool { return true }
+
 func TestCountUnreadCountsPeerMessagesAfterTheMark(t *testing.T) {
 	now := time.Now()
 	mark := now.Add(-time.Hour)
@@ -39,11 +41,11 @@ func TestCountUnreadCountsPeerMessagesAfterTheMark(t *testing.T) {
 		peerLine("new one", now.Add(-10*time.Minute)),
 		peerLine("new two", now),
 	}
-	if got := countUnread(entries, mark, unreadTestNick); got != 2 {
+	if got := countUnreadFiltered(entries, mark, unreadTestNick, allowAllMessages); got != 2 {
 		t.Errorf("after the mark: %d unread, want 2", got)
 	}
 	// A chat never marked read counts every peer message.
-	if got := countUnread(entries, time.Time{}, unreadTestNick); got != 4 {
+	if got := countUnreadFiltered(entries, time.Time{}, unreadTestNick, allowAllMessages); got != 4 {
 		t.Errorf("never read: %d unread, want 4", got)
 	}
 }
@@ -58,29 +60,33 @@ func TestNewestUnreadSkipsOwnAndDaemonLines(t *testing.T) {
 		{From: unreadTestNick, Message: "my reply", Timestamp: now.Add(time.Hour).Unix()},
 		{From: "bob", Message: "Completed KX", Timestamp: now.Unix(), Internal: true},
 	}
-	got, ok := newestUnread(entries, unreadTestNick)
+	got, ok := newestUnreadFiltered(entries, unreadTestNick, 0, false, allowAllMessages)
 	if !ok || got.Unix() != peer.Unix() {
 		t.Fatalf("newest = %v (%v), want the peer message at %v", got, ok, peer)
 	}
-	if n := countUnread(entries, got, unreadTestNick); n != 0 {
+	if n := countUnreadFiltered(entries, got, unreadTestNick, allowAllMessages); n != 0 {
 		t.Errorf("%d unread after marking at the newest, want 0", n)
 	}
-	if _, ok := newestUnread(entries[2:], unreadTestNick); ok {
+	if _, ok := newestUnreadFiltered(entries[2:], unreadTestNick, 0, false, allowAllMessages); ok {
 		t.Error("own and daemon lines alone gave a mark, want none")
 	}
 }
 
-func TestSeedMarkLeavesMarkedChatsAlone(t *testing.T) {
+func TestNewestUnreadFilteredRespectsFloorAndEmptyEntries(t *testing.T) {
 	now := time.Now()
-	entries := []clientdb.PMLogEntry{peerLine("hi", now.Add(-time.Hour)), peerLine("there", now)}
-	if got, ok := seedMark(time.Time{}, entries, unreadTestNick); !ok || got.Unix() != now.Unix() {
-		t.Errorf("never read: seed %v (%v), want the newest message at %v", got, ok, now)
+	earlier := now.Add(-time.Hour)
+	entries := []clientdb.PMLogEntry{peerLine("hi", earlier), peerLine("there", now)}
+	if got, ok := newestUnreadFiltered(entries, unreadTestNick, 0, false, allowAllMessages); !ok || got.Unix() != now.Unix() {
+		t.Errorf("unfloored: newest %v (%v), want %v", got, ok, now)
 	}
-	if _, ok := seedMark(now.Add(-time.Hour), entries, unreadTestNick); ok {
-		t.Error("a chat already marked read was seeded again")
+	if got, ok := newestUnreadFiltered(entries, unreadTestNick, earlier.Unix(), true, allowAllMessages); !ok || got.Unix() != now.Unix() {
+		t.Errorf("floored at earlier: newest %v (%v), want %v", got, ok, now)
 	}
-	if _, ok := seedMark(time.Time{}, nil, unreadTestNick); ok {
-		t.Error("an empty chat was seeded")
+	if _, ok := newestUnreadFiltered(entries, unreadTestNick, now.Unix(), true, allowAllMessages); ok {
+		t.Error("floored at newest: returned a mark, want none")
+	}
+	if _, ok := newestUnreadFiltered(nil, unreadTestNick, 0, false, allowAllMessages); ok {
+		t.Error("an empty chat returned a mark, want none")
 	}
 }
 
@@ -97,12 +103,14 @@ func TestVisiblePMEntriesHidesProtocolFrames(t *testing.T) {
 		peerLine(msig.SampleEnvelope, now),
 		peerLine("hello", now),
 	}
+	if n := countUnreadFiltered(entries, time.Time{}, unreadTestNick, func(msg string) bool {
+		return isVisiblePM(nil, zkidentity.ShortID{}, msg)
+	}); n != 1 {
+		t.Errorf("%d unread, want 1", n)
+	}
 	visible := visiblePMEntries(nil, zkidentity.ShortID{}, entries)
 	if len(visible) != 1 || visible[0].Message != "hello" {
 		t.Fatalf("visible = %+v, want only the chat line", visible)
-	}
-	if n := countUnread(visible, time.Time{}, unreadTestNick); n != 1 {
-		t.Errorf("%d unread, want 1", n)
 	}
 }
 
@@ -166,5 +174,105 @@ func TestSeedLastReadRunsOncePerIdentity(t *testing.T) {
 	}
 	if err := seedLastRead(context.Background(), nil, nil, dir, slog.Disabled); err != nil {
 		t.Fatalf("seedLastRead: %v", err)
+	}
+}
+
+func TestCountAndNewestUnreadFilteredSkipAlreadyReadEntries(t *testing.T) {
+	base := time.Unix(1_700_000_000, 0)
+	entries := make([]clientdb.PMLogEntry, 0, 1005)
+	for i := 0; i < 1000; i++ {
+		entries = append(entries, peerLine("old-msg", base.Add(time.Duration(i)*time.Second)))
+	}
+	mark := base.Add(999 * time.Second)
+	entries = append(entries,
+		clientdb.PMLogEntry{From: unreadTestNick, Message: "my-msg", Timestamp: base.Add(1001 * time.Second).Unix()},
+		clientdb.PMLogEntry{From: "bob", Message: "internal", Timestamp: base.Add(1002 * time.Second).Unix(), Internal: true},
+		peerLine("blocked-spam", base.Add(1003*time.Second)),
+		peerLine("visible-1", base.Add(1004*time.Second)),
+		peerLine("visible-2", base.Add(1005*time.Second)),
+	)
+
+	var countChecks int
+	gotCount := countUnreadFiltered(entries, mark, unreadTestNick, func(msg string) bool {
+		countChecks++
+		return msg != "blocked-spam"
+	})
+	if gotCount != 2 {
+		t.Fatalf("countUnreadFiltered = %d, want 2", gotCount)
+	}
+	if countChecks != 3 {
+		t.Fatalf("countUnreadFiltered ran visible predicate %d times, want 3 (unread peer entries only)", countChecks)
+	}
+
+	var newestChecks int
+	gotNewest, ok := newestUnreadFiltered(entries, unreadTestNick, mark.Unix(), true, func(msg string) bool {
+		newestChecks++
+		return msg != "blocked-spam"
+	})
+	if !ok || gotNewest.Unix() != base.Add(1005*time.Second).Unix() {
+		t.Fatalf("newestUnreadFiltered = (%v, %v), want ts=%d", gotNewest, ok, base.Add(1005*time.Second).Unix())
+	}
+	if newestChecks != 1 {
+		t.Fatalf("newestUnreadFiltered ran visible predicate %d times, want 1 (newest visible entry only)", newestChecks)
+	}
+}
+
+func TestUnreadCacheEvictsSingleEntryNotWholeMap(t *testing.T) {
+	s := &StatusServer{}
+	st := msgLogStat{name: "a.log", size: 10, modNano: 100}
+	for i := 0; i < maxUnreadCacheEntries+5; i++ {
+		var id zkidentity.ShortID
+		id[0] = byte(i >> 8)
+		id[1] = byte(i)
+		s.storeUnreadCache(chatRef{id: id}, st, 1, "me", 1, i)
+	}
+	s.unreadCacheMu.Lock()
+	gotLen := len(s.unreadCache)
+	s.unreadCacheMu.Unlock()
+	if gotLen != maxUnreadCacheEntries {
+		t.Fatalf("unreadCache len = %d after overflow, want %d (single-entry eviction)", gotLen, maxUnreadCacheEntries)
+	}
+}
+
+func TestIndexMsgLogsIndexesGroupchatPrefixedPMNicks(t *testing.T) {
+	dir := t.TempDir()
+	var pmID, renamedPMID, gcID zkidentity.ShortID
+	pmID[0] = 0x11
+	renamedPMID[0] = 0x22
+	gcID[0] = 0x33
+
+	files := []string{
+		"groupchat.alice." + pmID.String() + ".log",
+		"bob." + renamedPMID.String() + ".log",
+		"groupchat.bob." + renamedPMID.String() + ".log",
+		"groupchat.mygc." + gcID.String() + ".log",
+	}
+	for _, f := range files {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("line\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pmLogs, gcLogs, ok := indexMsgLogs(dir)
+	if !ok {
+		t.Fatal("indexMsgLogs returned ok=false")
+	}
+
+	pmSt, exists := pmLogs[pmID.String()]
+	if !exists {
+		t.Fatalf("contact with groupchat. nick missing from pmLogs")
+	}
+	if pmSt.ambiguous || pmSt.name != "groupchat.alice."+pmID.String()+".log" {
+		t.Fatalf("unexpected pmLogs[pmID] = %+v", pmSt)
+	}
+
+	renamedSt, exists := pmLogs[renamedPMID.String()]
+	if !exists || !renamedSt.ambiguous {
+		t.Fatalf("renamed contact with both bob.* and groupchat.bob.* logs should be ambiguous, got (%+v, %v)", renamedSt, exists)
+	}
+
+	gcSt, exists := gcLogs[gcID.String()]
+	if !exists || gcSt.ambiguous || gcSt.name != "groupchat.mygc."+gcID.String()+".log" {
+		t.Fatalf("unexpected gcLogs[gcID] = (%+v, %v)", gcSt, exists)
 	}
 }

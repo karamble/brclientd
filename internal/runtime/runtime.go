@@ -2,10 +2,11 @@
 // Use of this source code is governed by an ISC
 // license that can be found in the LICENSE file.
 
-// Package runtime hosts brclientd's long-running surfaces once identity has
-// been provisioned: the BR client core (client.Run), the JSON-RPC clientrpc
-// listener (BR's stock surface, currently exposing VersionService) and the
-// /status HTTP endpoint that surfaces CheckLNWalletUsable + connection state.
+// Package runtime hosts brclientd's long-running surfaces: the companion mTLS
+// StatusServer HTTP/NDJSON/WebSocket API, the Bison Relay client core
+// (client.Run), the optional BR-MCP client bridge, and the full clientrpc
+// JSON-RPC WebSocket listener (Version, Chat, GC, Posts, Payments, Resources,
+// and Content services, started after dcrlnd gates and identity provisioning).
 package runtime
 
 import (
@@ -91,14 +92,15 @@ const (
 	paySchemeFree   = "free"
 )
 
-// Run brings up the /status HTTP server and clientrpc.VersionService
-// immediately, polls dcrlnd until its wallet is unlocked, then starts BR
-// client.Run, conditionally serves the pre-setup endpoint while
-// LocalIDIniter is blocked waiting for a new identity, and finally hands
-// off to the long-running goroutines. Blocks until ctx is cancelled.
+// Run starts the companion mTLS StatusServer immediately, waits for the dcrlnd
+// wallet and hub-channel gates (unless running on payscheme=free), starts the
+// Bison Relay client core and optional BR-MCP bridge, serves the one-shot
+// pre-setup endpoint on the clientrpc address while no local identity exists,
+// and then binds the full clientrpc JSON-RPC server. Blocks until ctx is
+// cancelled or a worker exits with an error.
 func Run(ctx context.Context, cfg Config) error {
-	// Own cancel so the restore path below can unwind the already-running
-	// goroutines before returning.
+	// Own cancel so any early return or restore unwinds all already-running
+	// goroutines (including statusSrv and c.Run/clientdb) before Run returns.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -113,10 +115,18 @@ func Run(ctx context.Context, cfg Config) error {
 	notes := newNotificationStore(cfg.DataDir, cfg.Log)
 	brSettings := newBRSettingsStore(cfg.DataDir, cfg.Log)
 	groups := newContactGroupsStore(cfg.DataDir, cfg.Log)
+	paidShares := newPaidSharesCache()
 	effectiveBehavior := brSettings.behavior()
 	restartCh := make(chan struct{})
 
 	g, gctx := errgroup.WithContext(ctx)
+	waited := false
+	defer func() {
+		cancel()
+		if !waited {
+			_ = g.Wait()
+		}
+	}()
 
 	// /status comes up before anything else so the dashboard can render
 	// the gate stages while we wait for dcrlnd to unlock + the channel to
@@ -154,10 +164,12 @@ func Run(ctx context.Context, cfg Config) error {
 		Settings:          brSettings,
 		EffectiveBehavior: effectiveBehavior,
 		RestartCh:         restartCh,
-		PagesDir:          cfg.PagesDir,
-		DataDir:           cfg.DataDir,
-		AppName:           cfg.AppName,
-		AppVersion:        cfg.AppVersion,
+		PagesDir:             cfg.PagesDir,
+		DataDir:              cfg.DataDir,
+		AppDataDir:           cfg.AppDataDir,
+		AppName:              cfg.AppName,
+		AppVersion:           cfg.AppVersion,
+		onSharedFilesChanged: paidShares.Invalidate,
 	}
 	g.Go(func() error { return statusSrv.Run(gctx) })
 
@@ -222,6 +234,7 @@ func Run(ctx context.Context, cfg Config) error {
 		DownloadCaps:    downloadCaps,
 		Notes:           notes,
 		Groups:          groups,
+		PaidShares:      paidShares,
 		Behavior:        effectiveBehavior,
 		LogFn:           cfg.LogFn,
 		IdentityChan:    identityChan,
@@ -288,13 +301,17 @@ func Run(ctx context.Context, cfg Config) error {
 	// / dcrdata) while exchange rates are on. It self-throttles to a 10 minute
 	// refresh and exits with the context; the /rates endpoint reads the cached
 	// value via c.Rates().Get.
-	rates := newRatesSwitch(gctx, c.Rates().Run, func() { c.Rates().Set(0, 0) })
+	rates := newRatesSwitch(gctx, c.Rates().Run, func() {
+		c.Rates().Set(0, 0)
+		statusSrv.ClearRatesCache()
+	})
 	rates.Set(effectiveBehavior.ExchangeRates)
 	statusSrv.SetRatesSwitch(rates)
 
 	select {
 	case <-cfg.DB.RunStarted():
 	case <-gctx.Done():
+		waited = true
 		return g.Wait()
 	}
 
@@ -320,12 +337,8 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		if err := preSetup.Run(gctx); err != nil {
 			if errors.Is(err, setup.ErrRestorePending) {
-				// A restore tarball was staged. Unwind the running
-				// goroutines so the clientdb closes cleanly, then
-				// surface the sentinel so main exits and the
-				// supervisor relaunch extracts the tarball.
-				cancel()
-				g.Wait()
+				// Deferred unwind cancels gctx and awaits g.Wait() before
+				// returning so clientdb closes cleanly before supervisor exit.
 				return setup.ErrRestorePending
 			}
 			return fmt.Errorf("pre-setup endpoint: %w", err)
@@ -348,6 +361,7 @@ func Run(ctx context.Context, cfg Config) error {
 	// services have a live *client.Client to bind into.
 	g.Go(func() error { return runClientRPC(gctx, cfg, c, dcrlndPay) })
 
+	waited = true
 	return g.Wait()
 }
 
