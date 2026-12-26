@@ -7,7 +7,6 @@ package runtime
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -113,16 +112,29 @@ func (s *storeController) readTemplate(name string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("invalid template name")
 	}
-	data, err := os.ReadFile(filepath.Join(s.storeDir, n))
+	root, err := os.OpenRoot(s.storeDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	fi, err := root.Lstat(n)
+	if err != nil {
+		return "", err
+	}
+	if !fi.Mode().IsRegular() {
+		return "", fmt.Errorf("not a regular file")
+	}
+	data, err := root.ReadFile(n)
 	if err != nil {
 		return "", err
 	}
 	return string(data), nil
 }
 
-// saveTemplate writes a template via temp+rename so the store's watcher never
-// reloads a partial file. A bad template makes reloadStore skip the change and
-// keep the previous one, so a broken save is recoverable.
+// saveTemplate writes a template via unique temp+rename inside os.Root so the
+// store's watcher never reloads a partial file and symlinks cannot escape
+// storeDir. A bad template makes reloadStore skip the change and keep the
+// previous one, so a broken save is recoverable.
 func (s *storeController) saveTemplate(name, content string) error {
 	n, ok := validateTemplateName(name)
 	if !ok {
@@ -131,14 +143,20 @@ func (s *storeController) saveTemplate(name, content string) error {
 	if templateHasUnsafeEmbed(content) {
 		return fmt.Errorf("template embeds may only reference files inside the store directory")
 	}
+	s.templatesMu.Lock()
+	defer s.templatesMu.Unlock()
 	if err := os.MkdirAll(s.storeDir, 0o700); err != nil {
 		return err
 	}
-	tmp := filepath.Join(s.storeDir, n+".tmp")
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+	root, err := os.OpenRoot(s.storeDir)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, filepath.Join(s.storeDir, n))
+	defer root.Close()
+	if fi, err := root.Lstat(n); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to write through a symlink")
+	}
+	return rootAtomicWrite(root, n, strings.NewReader(content), 0o644)
 }
 
 func (s *storeController) deleteTemplate(name string) error {
@@ -146,7 +164,17 @@ func (s *storeController) deleteTemplate(name string) error {
 	if !ok {
 		return fmt.Errorf("invalid template name")
 	}
-	if err := os.Remove(filepath.Join(s.storeDir, n)); err != nil && !os.IsNotExist(err) {
+	s.templatesMu.Lock()
+	defer s.templatesMu.Unlock()
+	root, err := os.OpenRoot(s.storeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(n); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil

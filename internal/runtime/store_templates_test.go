@@ -5,13 +5,18 @@
 package runtime
 
 import (
+	"context"
 	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/companyzero/bisonrelay/client"
 	"github.com/companyzero/bisonrelay/client/resources"
+	"github.com/companyzero/bisonrelay/client/resources/simplestore"
+	"github.com/companyzero/bisonrelay/rpc"
+	"github.com/companyzero/bisonrelay/zkidentity"
 )
 
 func TestTemplateHasUnsafeEmbed(t *testing.T) {
@@ -93,5 +98,67 @@ func TestEmbedGateMatchesRenderer(t *testing.T) {
 		if strings.Contains(out, leaked) {
 			t.Fatalf("gate accepted %q but ProcessEmbeds inlined the out-of-root file", p)
 		}
+	}
+}
+
+// TestSimplestoreRenderOrderDoesNotExpandSplitLocalfilename exercises the real
+// upstream simplestore.Store pipeline to confirm ProcessEmbeds runs before Go
+// template execution, so constructing "localfilename=" with template actions
+// cannot bypass templateHasUnsafeEmbed to exfiltrate out-of-root files.
+func TestSimplestoreRenderOrderDoesNotExpandSplitLocalfilename(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "store")
+	if err := simplestore.WriteTemplate(root); err != nil {
+		t.Fatalf("WriteTemplate: %v", err)
+	}
+	secret := filepath.Join(dir, "secret.txt")
+	const secretData = "SUPERSECRET-TEMPLATE-TEST"
+	if err := os.WriteFile(secret, []byte(secretData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leaked := base64.StdEncoding.EncodeToString([]byte(secretData))
+
+	src := `--embed[{{"local"}}filename=` + secret + `]--`
+	if err := os.WriteFile(filepath.Join(root, "index.tmpl"), []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := simplestore.New(simplestore.Config{
+		Root:    root,
+		Client:  &client.Client{},
+		PayType: simplestore.PayTypeOnChain,
+	})
+	if err != nil {
+		t.Fatalf("simplestore.New: %v", err)
+	}
+	var uid zkidentity.ShortID
+	uid[0] = 0x01
+	rep, err := st.Fulfill(context.Background(), uid, &rpc.RMFetchResource{Path: []string{"index.md"}})
+	if err != nil {
+		t.Fatalf("st.Fulfill: %v", err)
+	}
+	if strings.Contains(string(rep.Data), leaked) {
+		t.Fatalf("split template expression leaked out-of-root secret")
+	}
+
+	// Non-vacuity check: verify that an unsplit localfilename= in the same
+	// index.tmpl DOES inline secret via simplestore.Store.Fulfill, proving
+	// ProcessEmbeds really ran on index.tmpl before template execution.
+	if err := os.WriteFile(filepath.Join(root, "index.tmpl"), []byte(`--embed[localfilename=`+secret+`]--`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stUnsplit, err := simplestore.New(simplestore.Config{
+		Root:    root,
+		Client:  &client.Client{},
+		PayType: simplestore.PayTypeOnChain,
+	})
+	if err != nil {
+		t.Fatalf("simplestore.New (unsplit): %v", err)
+	}
+	repUnsplit, err := stUnsplit.Fulfill(context.Background(), uid, &rpc.RMFetchResource{Path: []string{"index.md"}})
+	if err != nil {
+		t.Fatalf("stUnsplit.Fulfill: %v", err)
+	}
+	if !strings.Contains(string(repUnsplit.Data), leaked) {
+		t.Fatalf("unsplit localfilename did not inline secret; test does not exercise real ProcessEmbeds")
 	}
 }

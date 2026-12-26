@@ -7,7 +7,9 @@ package runtime
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -78,6 +80,12 @@ func (s *storeController) productsDir() string {
 // listProducts reads every products/*.toml and returns the products in stable
 // order, last SKU winning on collision.
 func (s *storeController) listProducts() ([]storeProduct, error) {
+	s.productsMu.Lock()
+	defer s.productsMu.Unlock()
+	return s.listProductsLocked()
+}
+
+func (s *storeController) listProductsLocked() ([]storeProduct, error) {
 	dir := s.productsDir()
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -92,13 +100,14 @@ func (s *storeController) listProducts() ([]storeProduct, error) {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".toml" {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		full := filepath.Join(dir, e.Name())
+		data, err := os.ReadFile(full)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("read %s: %w", e.Name(), err)
 		}
 		var pf storeProductsFile
 		if err := toml.Unmarshal(data, &pf); err != nil {
-			continue
+			return nil, fmt.Errorf("parse %s: %w", e.Name(), err)
 		}
 		for _, p := range pf.Products {
 			if _, seen := bySKU[p.SKU]; !seen {
@@ -114,25 +123,18 @@ func (s *storeController) listProducts() ([]storeProduct, error) {
 	return out, nil
 }
 
-// writeAllProducts consolidates the full product set into products.toml (via a
-// temp file + atomic rename so the store's watcher never reads a partial file)
-// and removes any other *.toml in products/. This keeps the dashboard the
-// single source of truth and prevents the store from seeing a duplicate SKU
-// across files.
-func (s *storeController) writeAllProducts(products []storeProduct) error {
+// writeAllProductsLocked consolidates the full product set into products.toml
+// (via a unique temp file + atomic rename so the store's watcher never reads a
+// partial file) and removes any other *.toml in products/. Caller must hold
+// s.productsMu and must have successfully merged all *.toml files via
+// listProductsLocked.
+func (s *storeController) writeAllProductsLocked(products []storeProduct) error {
 	dir := s.productsDir()
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	data, err := toml.Marshal(storeProductsFile{Products: products})
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(dir, storeProductsFilename+".tmp")
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, filepath.Join(dir, storeProductsFilename)); err != nil {
+	if err := atomicWriteFile(filepath.Join(dir, storeProductsFilename), data, 0o600); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(dir)
@@ -158,6 +160,9 @@ func (s *storeController) saveProduct(p storeProduct, create bool) error {
 	if p.Title == "" {
 		return fmt.Errorf("title is required")
 	}
+	if math.IsNaN(p.Price) || math.IsInf(p.Price, 0) || p.Price < 0 {
+		return fmt.Errorf("price must be a finite non-negative number")
+	}
 	if err := validateProductContent(p); err != nil {
 		return err
 	}
@@ -171,7 +176,9 @@ func (s *storeController) saveProduct(p storeProduct, create bool) error {
 		}
 		p.SendFilename = rel
 	}
-	products, err := s.listProducts()
+	s.productsMu.Lock()
+	defer s.productsMu.Unlock()
+	products, err := s.listProductsLocked()
 	if err != nil {
 		return err
 	}
@@ -189,47 +196,64 @@ func (s *storeController) saveProduct(p storeProduct, create bool) error {
 	if !replaced {
 		products = append(products, p)
 	}
-	return s.writeAllProducts(products)
+	return s.writeAllProductsLocked(products)
 }
 
-// saveStoreFile writes an uploaded file to relPath under the store dir
-// (creating parent dirs), returning the cleaned relative path. The path is
-// gated by validateStoreMediaRel (no templates, no operational dirs, no
-// traversal). When overwrite is false an existing file is left untouched and an
-// error returned, so an upload never silently clobbers a cover/download/banner.
-// A pre-existing symlink at the target is refused so a write can't be redirected
-// out of the store dir. These are the files products reference via SendFilename
-// for digital delivery on payment, plus cover images and the header banner.
+// saveStoreFile writes an uploaded file to relPath under the store dir via
+// os.Root (creating parent dirs), returning the cleaned relative path. The
+// path is gated by validateStoreMediaRel (no templates, no operational dirs,
+// no traversal). When overwrite is false an existing file is left untouched
+// and an error returned, so an upload never silently clobbers a
+// cover/download/banner. Symlinks at parent dirs or target are refused or
+// bypassed safely via os.Root, and partial writes are removed on failure.
 func (s *storeController) saveStoreFile(relPath string, overwrite bool, src io.Reader) (string, error) {
 	rel, err := s.validateStoreMediaRel(relPath)
 	if err != nil {
 		return "", err
 	}
-	full := filepath.Join(s.storeDir, rel)
-	if fi, err := os.Lstat(full); err == nil {
+	if err := os.MkdirAll(s.storeDir, 0o700); err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(s.storeDir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if fi, err := root.Lstat(rel); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("refusing to write through a symlink")
 		}
 		if !overwrite {
 			return "", fmt.Errorf("file already exists: %s", rel)
 		}
+		if !fi.Mode().IsRegular() {
+			return "", fmt.Errorf("target is not a regular file")
+		}
 	}
-	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-		return "", err
-	}
-	// O_EXCL on create closes the create-time TOCTOU/symlink window; O_TRUNC is
-	// only used when the caller explicitly opted into overwriting an existing
-	// regular file (verified above).
-	flags := os.O_WRONLY | os.O_CREATE | os.O_EXCL
 	if overwrite {
-		flags = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+		if err := rootAtomicWrite(root, rel, src, 0o644); err != nil {
+			return "", err
+		}
+		return rel, nil
 	}
-	f, err := os.OpenFile(full, flags, 0o644)
+	if dir := path.Dir(rel); dir != "." {
+		if err := root.MkdirAll(dir, 0o700); err != nil {
+			return "", err
+		}
+	}
+	// O_EXCL on create closes the create-time TOCTOU/symlink window; remove
+	// the partial file on copy/close failure so retries do not hit ErrExist.
+	f, err := root.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
 	if _, err := io.Copy(f, src); err != nil {
+		_ = f.Close()
+		_ = root.Remove(rel)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = root.Remove(rel)
 		return "", err
 	}
 	return rel, nil
@@ -237,7 +261,9 @@ func (s *storeController) saveStoreFile(relPath string, overwrite bool, src io.R
 
 // deleteProduct removes a product by SKU.
 func (s *storeController) deleteProduct(sku string) error {
-	products, err := s.listProducts()
+	s.productsMu.Lock()
+	defer s.productsMu.Unlock()
+	products, err := s.listProductsLocked()
 	if err != nil {
 		return err
 	}
@@ -247,5 +273,5 @@ func (s *storeController) deleteProduct(sku string) error {
 			out = append(out, p)
 		}
 	}
-	return s.writeAllProducts(out)
+	return s.writeAllProductsLocked(out)
 }

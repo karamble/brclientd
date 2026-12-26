@@ -9,9 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/companyzero/bisonrelay/client"
 	"github.com/companyzero/bisonrelay/client/clientintf"
@@ -107,6 +110,17 @@ type storeController struct {
 	mode        storeMode
 	store       *simplestore.Store
 	storeCancel context.CancelFunc
+	storeDone   chan struct{}
+
+	// dockMu serializes DockResources/UndockResources transitions across
+	// remoteProvider and switchableProvider so override state stays atomic.
+	dockMu sync.Mutex
+
+	// Per-artifact mutexes serialize read-modify-write mutations on store
+	// products, orders, and templates.
+	productsMu  sync.Mutex
+	ordersMu    sync.Mutex
+	templatesMu sync.Mutex
 }
 
 // newStoreController builds the controller, preferring a previously-persisted
@@ -171,12 +185,23 @@ func (s *storeController) Mode() storeMode {
 func (s *storeController) SetMode(m storeMode) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prev := s.mode
 	s.stopStoreLocked()
 	s.mode = m
 	if err := s.applyModeLocked(); err != nil {
+		// Roll back in-memory mode and restore the previous provider so
+		// Mode() never reports a failed mode.
+		s.mode = prev
+		_ = s.applyModeLocked()
 		return err
 	}
-	return s.saveMode()
+	if err := s.saveMode(); err != nil {
+		s.stopStoreLocked()
+		s.mode = prev
+		_ = s.applyModeLocked()
+		return err
+	}
+	return nil
 }
 
 // DockResources connects a third-party service as the live resource provider,
@@ -185,6 +210,8 @@ func (s *storeController) SetMode(m storeMode) error {
 // override routes every fetch to the service; the configured off/pages/store
 // mode is left untouched and resumes automatically on undock.
 func (s *storeController) DockResources(ch chan resourceRequestEvent) bool {
+	s.dockMu.Lock()
+	defer s.dockMu.Unlock()
 	if !s.remote.attach(ch) {
 		return false
 	}
@@ -194,6 +221,8 @@ func (s *storeController) DockResources(ch chan resourceRequestEvent) bool {
 
 // UndockResources disconnects the service and reverts to the configured mode.
 func (s *storeController) UndockResources(ch chan resourceRequestEvent) {
+	s.dockMu.Lock()
+	defer s.dockMu.Unlock()
 	s.remote.detach(ch)
 	if !s.remote.docked() {
 		s.prov.setOverride(nil)
@@ -224,7 +253,137 @@ func (s *storeController) enablePagesLocked() error {
 	if err := ensurePagesDir(s.pagesDir); err != nil {
 		return fmt.Errorf("prepare pages dir: %w", err)
 	}
+	if err := verifyPagesTree(s.pagesDir); err != nil {
+		return fmt.Errorf("validate pages dir: %w", err)
+	}
 	s.prov.set(resources.NewFilesystemResource(s.pagesDir, s.logFn("PAGE")))
+	return nil
+}
+
+// verifyPagesTree checks on-disk pages before mounting FilesystemResource so
+// restored or pre-existing files cannot smuggle symlinks or out-of-root
+// localfilename= embeds past handlePagesLocalSave.
+func verifyPagesTree(pagesDir string) error {
+	root, err := os.OpenRoot(pagesDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return filepath.WalkDir(pagesDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == pagesDir {
+			return nil
+		}
+		rel, err := filepath.Rel(pagesDir, p)
+		if err != nil {
+			return err
+		}
+		slashRel := filepath.ToSlash(rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to host pages containing symlink %q", slashRel)
+		}
+		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+			return nil
+		}
+		data, err := root.ReadFile(slashRel)
+		if err != nil {
+			return fmt.Errorf("read page %q: %w", slashRel, err)
+		}
+		if templateHasUnsafeEmbed(string(data)) {
+			return fmt.Errorf("page %q contains unsafe localfilename embed", slashRel)
+		}
+		return nil
+	})
+}
+
+// verifyStoreTree checks on-disk simplestore templates, product sendfilenames,
+// and order snapshots before starting simplestore so restored or pre-existing
+// files cannot exfiltrate arbitrary host files via ProcessEmbeds or SendFile.
+func (s *storeController) verifyStoreTree() error {
+	root, err := os.OpenRoot(s.storeDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := filepath.WalkDir(s.storeDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == s.storeDir {
+			return nil
+		}
+		rel, err := filepath.Rel(s.storeDir, p)
+		if err != nil {
+			return err
+		}
+		slashRel := filepath.ToSlash(rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to host store containing symlink %q", slashRel)
+		}
+		if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".tmpl") {
+			return nil
+		}
+		data, err := root.ReadFile(slashRel)
+		if err != nil {
+			return fmt.Errorf("read template %q: %w", slashRel, err)
+		}
+		if templateHasUnsafeEmbed(string(data)) {
+			return fmt.Errorf("template %q contains unsafe localfilename embed", slashRel)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	products, err := s.listProducts()
+	if err != nil {
+		return fmt.Errorf("read store products: %w", err)
+	}
+	for _, prod := range products {
+		if prod.SendFilename != "" {
+			if err := s.validateOnDiskSendFilename(prod.SendFilename); err != nil {
+				return fmt.Errorf("product %q has unsafe sendfilename %q: %w", prod.SKU, prod.SendFilename, err)
+			}
+		}
+	}
+	orders, err := s.listOrders()
+	if err != nil {
+		return fmt.Errorf("read store orders: %w", err)
+	}
+	for _, ord := range orders {
+		for _, item := range ord.Cart.Items {
+			if item == nil || item.Product == nil || item.Product.SendFilename == "" {
+				continue
+			}
+			if err := s.validateOnDiskSendFilename(item.Product.SendFilename); err != nil {
+				return fmt.Errorf("order %d has unsafe sendfilename %q: %w", uint64(ord.ID), item.Product.SendFilename, err)
+			}
+		}
+	}
+	return nil
+}
+
+// validateOnDiskSendFilename verifies a raw SendFilename persisted in
+// products/*.toml or orders/*/*.json is already a clean store-relative path
+// that simplestore.invoiceSettled cannot resolve outside storeDir (unlike
+// validateStoreMediaRel alone, which normalizes leading "/" and ".." via
+// filepath.Clean("/"+p) and expects the caller to overwrite with the cleaned
+// result).
+func (s *storeController) validateOnDiskSendFilename(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	if filepath.IsAbs(raw) || strings.HasPrefix(raw, "/") || strings.Contains(raw, "\\") || strings.Contains(raw, "..") {
+		return fmt.Errorf("path escapes store directory")
+	}
+	rel, err := s.validateStoreMediaRel(raw)
+	if err != nil {
+		return err
+	}
+	if rel != raw {
+		return fmt.Errorf("path %q is not canonical store-relative (%q)", raw, rel)
+	}
 	return nil
 }
 
@@ -242,10 +401,14 @@ func (s *storeController) enableStoreLocked() error {
 			return fmt.Errorf("seed demo store: %w", err)
 		}
 	}
+	if err := s.verifyStoreTree(); err != nil {
+		return fmt.Errorf("validate store dir: %w", err)
+	}
 	payType := s.mode.PayType
 	if payType == "" {
 		payType = "ln"
 	}
+	configuredPayType := payType
 	st, err := simplestore.New(simplestore.Config{
 		Root:        s.storeDir,
 		Log:         s.logFn("SSTR"),
@@ -262,7 +425,7 @@ func (s *storeController) enableStoreLocked() error {
 		OrderPlaced: func(order *simplestore.Order, msg string) {
 			s.publishOrder("store-order-placed", order, msg)
 			s.addOrderNote("New store order", order)
-			s.warnIfLNFellBack(order)
+			s.warnIfLNFellBack(order, configuredPayType)
 		},
 		StatusChanged: func(order *simplestore.Order, msg string) {
 			// BR v0.2.4's invoiceExpired() marks expired orders StatusPaid
@@ -280,9 +443,12 @@ func (s *storeController) enableStoreLocked() error {
 		return fmt.Errorf("init simplestore: %w", err)
 	}
 	storeCtx, cancel := context.WithCancel(s.rootCtx)
+	done := make(chan struct{})
 	s.store = st
 	s.storeCancel = cancel
+	s.storeDone = done
 	go func() {
+		defer close(done)
 		if err := st.Run(storeCtx); err != nil && !errors.Is(err, context.Canceled) {
 			s.logFn("SSTR").Errorf("simplestore.Run exited: %v", err)
 		}
@@ -292,11 +458,24 @@ func (s *storeController) enableStoreLocked() error {
 }
 
 func (s *storeController) stopStoreLocked() {
+	done := s.storeDone
 	if s.storeCancel != nil {
 		s.storeCancel()
 		s.storeCancel = nil
 	}
 	s.store = nil
+	s.storeDone = nil
+	if done != nil {
+		// Wait briefly for the retiring simplestore.Run to stop its fsnotify
+		// and invoice watchers before starting a replacement on storeDir.
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			if s.logFn != nil {
+				s.logFn("SSTR").Warnf("simplestore.Run did not exit within 5s of cancel")
+			}
+		}
+	}
 }
 
 func (s *storeController) publishOrder(typ string, order *simplestore.Order, msg string) {
@@ -329,8 +508,8 @@ func (s *storeController) addOrderNote(subject string, order *simplestore.Order)
 // could not invoice an order and fell back to on-chain (e.g. not enough inbound
 // capacity). The bell note links to the Lightning channels page so the owner
 // can request an inbound channel.
-func (s *storeController) warnIfLNFellBack(order *simplestore.Order) {
-	if s.notes == nil || s.mode.PayType != "ln" || order.PayType == simplestore.PayTypeLN {
+func (s *storeController) warnIfLNFellBack(order *simplestore.Order, configuredPayType string) {
+	if s.notes == nil || configuredPayType != "ln" || order.PayType == simplestore.PayTypeLN {
 		return
 	}
 	buyer := order.User.String()
@@ -345,12 +524,23 @@ func (s *storeController) warnIfLNFellBack(order *simplestore.Order) {
 }
 
 func (s *storeController) loadMode() (storeMode, bool) {
+	var log slog.Logger
+	if s.logFn != nil {
+		log = s.logFn("SSTR")
+	}
 	data, err := os.ReadFile(s.modeFile)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) && log != nil {
+			log.Warnf("Unable to read %s: %v", filepath.Base(s.modeFile), err)
+		}
 		return storeMode{}, false
 	}
 	var m storeMode
 	if err := json.Unmarshal(data, &m); err != nil {
+		if log != nil {
+			log.Warnf("Unable to parse %s (falling back to default): %v", filepath.Base(s.modeFile), err)
+		}
+		backupCorruptFile(s.modeFile, log)
 		return storeMode{}, false
 	}
 	if m.Mode == "" {
@@ -364,8 +554,5 @@ func (s *storeController) saveMode() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(s.modeFile), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(s.modeFile, data, 0o600)
+	return atomicWriteFile(s.modeFile, data, 0o600)
 }

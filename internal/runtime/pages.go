@@ -55,7 +55,7 @@ func (s *StatusServer) handlePagesFetch(w http.ResponseWriter, r *http.Request) 
 		Data          json.RawMessage `json:"data,omitempty"`
 		AsyncTargetID string          `json:"async_target_id,omitempty"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxContentJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -123,10 +123,14 @@ func (s *StatusServer) handlePagesFetch(w http.ResponseWriter, r *http.Request) 
 	// navigates away cancels the request, which unblocks this wait; the
 	// deferred unsub then drops the subscription.
 	ctx := r.Context()
+	stop := s.stopping()
 	for {
 		select {
 		case <-ctx.Done():
 			http.Error(w, "page fetch canceled", http.StatusGatewayTimeout)
+			return
+		case <-stop:
+			http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 			return
 		case evt, ok := <-ch:
 			if !ok {
@@ -182,11 +186,11 @@ func pagesEventMatches(evt NotifEvent, uidHex string, wantTag uint64, path []str
 		return false
 	}
 	if wantTag != 0 {
-		if t, _ := evt.Payload["tag"].(uint64); t == wantTag {
-			return true
+		if t, _ := evt.Payload["tag"].(uint64); t != 0 {
+			return t == wantTag
 		}
-		// Fall through to path matching: a bundled reply returns tag 0, so the
-		// tag we hold won't appear on the event.
+		// Fall through to path matching only when the event carries tag 0
+		// (e.g. a bundled reply whose tag is 0).
 	}
 	if a, _ := evt.Payload["async_target_id"].(string); a != asyncTargetID {
 		return false
@@ -283,11 +287,30 @@ func (s *StatusServer) handlePagesLocalFile(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "invalid page name", http.StatusBadRequest)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.PagesDir, name))
+	root, err := os.OpenRoot(s.PagesDir)
 	if os.IsNotExist(err) {
 		http.Error(w, "page not found", http.StatusNotFound)
 		return
 	}
+	if err != nil {
+		http.Error(w, "open pages dir: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer root.Close()
+	fi, err := root.Lstat(name)
+	if os.IsNotExist(err) {
+		http.Error(w, "page not found", http.StatusNotFound)
+		return
+	}
+	if err != nil {
+		http.Error(w, "stat page: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if !fi.Mode().IsRegular() {
+		http.Error(w, "page is not a regular file", http.StatusBadRequest)
+		return
+	}
+	data, err := root.ReadFile(name)
 	if err != nil {
 		http.Error(w, "read page: "+err.Error(), http.StatusBadGateway)
 		return
@@ -329,19 +352,24 @@ func (s *StatusServer) handlePagesLocalSave(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "page embeds may only reference files inside the pages directory", http.StatusBadRequest)
 		return
 	}
-	full := filepath.Join(s.PagesDir, name)
-	// Refuse to write through a pre-existing symlink (which could redirect the
-	// write outside the pages dir).
-	if fi, err := os.Lstat(full); err == nil && fi.Mode()&os.ModeSymlink != 0 {
-		http.Error(w, "refusing to write through a symlink", http.StatusBadRequest)
-		return
-	}
-	// Create any parent directories so subdirectory pages (docs/intro.md) save.
-	if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+	if err := os.MkdirAll(s.PagesDir, 0o700); err != nil {
 		http.Error(w, "create pages dir: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	if err := os.WriteFile(full, []byte(req.Content), 0o600); err != nil {
+	root, err := os.OpenRoot(s.PagesDir)
+	if err != nil {
+		http.Error(w, "open pages dir: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer root.Close()
+	// Refuse to write through a pre-existing symlink (which could redirect the
+	// write outside the pages dir). os.Root also prevents symlink traversal
+	// through any parent directory segment.
+	if fi, err := root.Lstat(name); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		http.Error(w, "refusing to write through a symlink", http.StatusBadRequest)
+		return
+	}
+	if err := rootAtomicWrite(root, name, strings.NewReader(req.Content), 0o600); err != nil {
 		http.Error(w, "write page: "+err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -512,7 +540,7 @@ func (s *StatusServer) handlePagesLocalDelete(w http.ResponseWriter, r *http.Req
 	var req struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := decodeJSON(w, r, maxControlJSONBytes, &req); err != nil {
 		http.Error(w, "decode body: "+err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -521,7 +549,17 @@ func (s *StatusServer) handlePagesLocalDelete(w http.ResponseWriter, r *http.Req
 		http.Error(w, "invalid page name", http.StatusBadRequest)
 		return
 	}
-	if err := os.Remove(filepath.Join(s.PagesDir, name)); err != nil && !os.IsNotExist(err) {
+	root, err := os.OpenRoot(s.PagesDir)
+	if os.IsNotExist(err) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err != nil {
+		http.Error(w, "open pages dir: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer root.Close()
+	if err := root.Remove(name); err != nil && !os.IsNotExist(err) {
 		http.Error(w, "delete page: "+err.Error(), http.StatusBadGateway)
 		return
 	}
