@@ -57,11 +57,24 @@ func applyPendingRestore(cfg *config.Config) error {
 	return nil
 }
 
+// Restore extraction bounds prevent a compressed archive from exhausting disk
+// or inode capacity (gzip bomb) while staying generous for mature BR state
+// directories containing embeds and shared-file downloads.
+const (
+	maxRestoreEntries    = 250_000
+	maxRestoreFileBytes  = 5 << 30  // 5 GiB per file
+	maxRestoreTotalBytes = 20 << 30 // 20 GiB total extracted
+)
+
 // extractRestore re-roots a client.Backup tarball into dataDir. Backup tar
 // entries carry the original absolute paths with the walked root as the
 // first entry, so that first entry is the prefix stripped from every other
-// entry. The on-disk rpc/ cert dir is kept and rpc/ entries in the tar are
-// skipped, so this instance's mTLS certs stay valid for the dashboard.
+// entry. The archive is extracted completely into a fresh sibling staging
+// directory first and only swapped into dataDir once the entire gzip+tar
+// stream finishes cleanly, so a truncated or malformed backup never wipes
+// pre-existing state. The on-disk rpc/ cert dir is kept and rpc/ entries in
+// the tar are skipped, so this instance's mTLS certs stay valid for the
+// dashboard.
 func extractRestore(staging, dataDir string) error {
 	f, err := os.Open(staging)
 	if err != nil {
@@ -84,13 +97,57 @@ func extractRestore(staging, dataDir string) error {
 		return errors.New("backup root entry has empty name")
 	}
 
-	// Wipe the fresh-boot state so restored files do not mix with it.
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	// Best-effort tighten pre-existing dataDir mounts (e.g. 0o755 volume
+	// roots) so top-level restored state files are not exposed to other users.
+	_ = os.Chmod(dataDir, 0o700)
+
+	// Stage inside dataDir so the final move is always a same-filesystem
+	// atomic rename per top-level entry, even when dataDir is a mount point
+	// inside a writable parent filesystem.
+	stageDir, err := os.MkdirTemp(dataDir, ".brclientd-restore-*")
+	if err != nil {
+		return fmt.Errorf("create restore staging dir: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+	stageBase := filepath.Base(stageDir)
+
+	var (
+		entryCount int
+		totalBytes int64
+	)
+	for hdr := first; ; {
+		entryCount++
+		if entryCount > maxRestoreEntries {
+			return fmt.Errorf("backup exceeds maximum entry count (%d)", maxRestoreEntries)
+		}
+		n, err := extractEntry(tr, hdr, prefix, stageDir, maxRestoreTotalBytes-totalBytes)
+		if err != nil {
+			return err
+		}
+		totalBytes += n
+		hdr, err = tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read tar: %w", err)
+		}
+	}
+	if err := gz.Close(); err != nil {
+		return fmt.Errorf("gzip trailer: %w", err)
+	}
+
+	// Archive validated and fully extracted; now replace non-rpc entries in
+	// dataDir with the staged tree.
 	entries, err := os.ReadDir(dataDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read data dir: %w", err)
 	}
 	for _, e := range entries {
-		if e.Name() == "rpc" {
+		if e.Name() == "rpc" || e.Name() == stageBase {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(dataDir, e.Name())); err != nil {
@@ -98,61 +155,73 @@ func extractRestore(staging, dataDir string) error {
 		}
 	}
 
-	for hdr := first; ; {
-		if err := extractEntry(tr, hdr, prefix, dataDir); err != nil {
-			return err
-		}
-		hdr, err = tr.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("read tar: %w", err)
+	stagedEntries, err := os.ReadDir(stageDir)
+	if err != nil {
+		return fmt.Errorf("read staged dir: %w", err)
+	}
+	for _, e := range stagedEntries {
+		if err := os.Rename(filepath.Join(stageDir, e.Name()), filepath.Join(dataDir, e.Name())); err != nil {
+			return fmt.Errorf("move restored %s: %w", e.Name(), err)
 		}
 	}
+	return nil
 }
 
-func extractEntry(tr *tar.Reader, hdr *tar.Header, prefix, dataDir string) error {
+func extractEntry(tr *tar.Reader, hdr *tar.Header, prefix, dataDir string, remainingBytes int64) (int64, error) {
 	name := filepath.ToSlash(hdr.Name)
 	if name != prefix && !strings.HasPrefix(name, prefix+"/") {
-		return fmt.Errorf("entry %q outside backup root %q", hdr.Name, prefix)
+		return 0, fmt.Errorf("entry %q outside backup root %q", hdr.Name, prefix)
 	}
 	rel := strings.TrimPrefix(strings.TrimPrefix(name, prefix), "/")
 	if rel == "" {
 		// The root entry itself; dataDir already exists.
-		return nil
+		return 0, nil
 	}
 	clean := filepath.Clean(filepath.FromSlash(rel))
 	if filepath.IsAbs(clean) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("unsafe path %q in backup", hdr.Name)
+		return 0, fmt.Errorf("unsafe path %q in backup", hdr.Name)
 	}
 	if clean == "rpc" || strings.HasPrefix(clean, "rpc"+string(os.PathSeparator)) {
-		return nil
+		return 0, nil
 	}
 	dest := filepath.Join(dataDir, clean)
 	switch hdr.Typeflag {
 	case tar.TypeDir:
-		return os.MkdirAll(dest, 0o700)
+		return 0, os.MkdirAll(dest, 0o700)
 	case tar.TypeReg:
+		if hdr.Size < 0 || hdr.Size > maxRestoreFileBytes {
+			return 0, fmt.Errorf("entry %q exceeds max file size (%d bytes)", hdr.Name, maxRestoreFileBytes)
+		}
+		limit := min(maxRestoreFileBytes, remainingBytes)
+		if hdr.Size > limit {
+			return 0, fmt.Errorf("backup exceeds max extracted size (%d bytes)", maxRestoreTotalBytes)
+		}
 		// MkdirAll instead of trusting dir-header ordering in the tar.
 		if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-			return err
+			return 0, err
 		}
-		mode := os.FileMode(hdr.Mode).Perm()
-		if mode == 0 {
-			mode = 0o600
-		}
-		out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+		// Always create restored state files with 0o600 rather than applying
+		// untrusted tar header modes (0o444/0o100 would brick OpenDB after
+		// restore; 0o666/0o777 would expose top-level secrets under 0o755 dirs).
+		out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 		if err != nil {
-			return err
+			return 0, err
 		}
-		if _, err := io.Copy(out, tr); err != nil {
+		n, err := io.Copy(out, io.LimitReader(tr, limit+1))
+		if err != nil {
 			out.Close()
-			return fmt.Errorf("write %s: %w", dest, err)
+			return 0, fmt.Errorf("write %s: %w", dest, err)
 		}
-		return out.Close()
+		if n > limit {
+			out.Close()
+			return 0, fmt.Errorf("entry %q exceeds restore size limit", hdr.Name)
+		}
+		if err := out.Close(); err != nil {
+			return 0, err
+		}
+		return n, nil
 	default:
 		// client.Backup only emits dirs and regular files; skip anything else.
-		return nil
+		return 0, nil
 	}
 }
