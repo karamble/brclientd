@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -159,26 +160,39 @@ func ensureCerts(cfg *config.Config) (certgen.Triplet, error) {
 }
 
 func certHosts(cfg *config.Config) []string {
-	hosts := []string{"localhost", "127.0.0.1", "::1"}
-	if h, err := os.Hostname(); err == nil && h != "" {
+	seen := make(map[string]struct{})
+	var hosts []string
+	add := func(h string) {
+		h = strings.TrimSpace(h)
+		if h == "" || h == "0.0.0.0" || h == "::" {
+			return
+		}
+		if _, dup := seen[h]; dup {
+			return
+		}
+		seen[h] = struct{}{}
 		hosts = append(hosts, h)
 	}
+	add("localhost")
+	add("127.0.0.1")
+	add("::1")
+	if h, err := os.Hostname(); err == nil && h != "" {
+		add(h)
+	}
+	addListen := func(addr string) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			return
+		}
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			host = strings.Trim(addr, "[]")
+		}
+		add(host)
+	}
 	for _, l := range cfg.ClientRPC.Listen {
-		host := l
-		if idx := strings.LastIndex(host, ":"); idx > 0 {
-			host = host[:idx]
-		}
-		if host == "" || host == "0.0.0.0" || host == "::" {
-			continue
-		}
-		hosts = append(hosts, host)
+		addListen(l)
 	}
+	addListen(cfg.Status.Listen)
 	return hosts
-}
-
-func primaryListen(listens []string) string {
-	if len(listens) == 0 {
-		return "0.0.0.0:" + config.DefaultClientRPCPort
-	}
-	return listens[0]
 }
