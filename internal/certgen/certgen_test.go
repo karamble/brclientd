@@ -6,7 +6,12 @@ package certgen
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"math/big"
 	"os"
 	"reflect"
 	"testing"
@@ -215,5 +220,124 @@ func TestRenewSignsALeafThatDoesNotHold(t *testing.T) {
 			}
 			verifies(t, tr, tr.ServerCertPath, x509.ExtKeyUsageServerAuth)
 		})
+	}
+}
+
+func TestRenewPreservesCustomECDSACAAndSignsLeaves(t *testing.T) {
+	now := time.Now()
+	tr := PathsIn(t.TempDir())
+
+	caPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "custom ECDSA CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.AddDate(10, 0, 0),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caPriv.PublicKey, caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caKeyDER, err := x509.MarshalECPrivateKey(caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePEM(tr.CACertPath, "CERTIFICATE", caDER, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePEM(tr.CAKeyPath, "EC PRIVATE KEY", caKeyDER, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Leaves due for renewal.
+	at := now.Add(-leafValidity).Add(10 * 24 * time.Hour)
+	if err := signLeaf(caTmpl, caPriv, "brclientd", hosts, x509.ExtKeyUsageServerAuth, tr.ServerCertPath, tr.ServerKeyPath, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := signLeaf(caTmpl, caPriv, "brclientd-client", nil, x509.ExtKeyUsageClientAuth, tr.ClientCertPath, tr.ClientKeyPath, at); err != nil {
+		t.Fatal(err)
+	}
+
+	caBefore := read(t, tr.CACertPath)
+	caKeyBefore := read(t, tr.CAKeyPath)
+
+	renewed, err := tr.Renew(hosts, now)
+	if err != nil || !reflect.DeepEqual(renewed, []string{"server", "client"}) {
+		t.Fatalf("renewed %v, err %v; want [server client]", renewed, err)
+	}
+	if !bytes.Equal(caBefore, read(t, tr.CACertPath)) || !bytes.Equal(caKeyBefore, read(t, tr.CAKeyPath)) {
+		t.Fatal("custom ECDSA CA was overwritten")
+	}
+	verifies(t, tr, tr.ServerCertPath, x509.ExtKeyUsageServerAuth)
+	verifies(t, tr, tr.ClientCertPath, x509.ExtKeyUsageClientAuth)
+}
+
+func TestRenewDoesNotWipeCAOnPermissionError(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 0000")
+	}
+	now := time.Now()
+	tr := setAt(t, now)
+	caBefore := read(t, tr.CACertPath)
+	if err := os.Chmod(tr.CAKeyPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(tr.CAKeyPath, 0o600) })
+
+	if _, err := tr.Renew(hosts, now); err == nil {
+		t.Fatal("expected permission error from Renew")
+	}
+	if !bytes.Equal(caBefore, read(t, tr.CACertPath)) {
+		t.Fatal("CA cert was overwritten on permission error")
+	}
+}
+
+func TestWritePEMEnforcesModeOnOverwrite(t *testing.T) {
+	p := PathsIn(t.TempDir()).ServerKeyPath
+	if err := os.WriteFile(p, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePEM(p, "PRIVATE KEY", []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestRenewReissuesServerCertWhenHostsChange(t *testing.T) {
+	now := time.Now()
+	tr := setAt(t, now)
+	caBefore := read(t, tr.CACertPath)
+	clientBefore := read(t, tr.ClientCertPath)
+
+	updatedHosts := []string{"localhost", "127.0.0.1", "brclientd", "192.168.1.50", "node.lan"}
+	renewed, err := tr.Renew(updatedHosts, now)
+	if err != nil || !reflect.DeepEqual(renewed, []string{"server"}) {
+		t.Fatalf("renewed = %v, err = %v; want [server]", renewed, err)
+	}
+	if !bytes.Equal(caBefore, read(t, tr.CACertPath)) {
+		t.Fatal("CA cert changed unexpectedly")
+	}
+	if !bytes.Equal(clientBefore, read(t, tr.ClientCertPath)) {
+		t.Fatal("client cert changed unexpectedly")
+	}
+	server := verifies(t, tr, tr.ServerCertPath, x509.ExtKeyUsageServerAuth)
+	for _, h := range updatedHosts {
+		if err := server.VerifyHostname(h); err != nil {
+			t.Errorf("renewed server cert does not cover %q: %v", h, err)
+		}
+	}
+	if renewed, err := tr.Renew(updatedHosts, now); err != nil || renewed != nil {
+		t.Fatalf("second Renew with same hosts renewed %v, err %v", renewed, err)
 	}
 }

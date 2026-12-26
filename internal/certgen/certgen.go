@@ -9,6 +9,7 @@
 package certgen
 
 import (
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -23,6 +24,11 @@ import (
 	"path/filepath"
 	"time"
 )
+
+// errCAInvalid marks a CA certificate/key pair that is missing, unparseable,
+// or mismatched so Renew can replace a broken pair without clobbering a valid
+// CA on transient filesystem or permission errors.
+var errCAInvalid = errors.New("invalid CA certificate or key")
 
 // Triplet groups the on-disk paths for the CA + server + client cert pairs.
 // leafValidity is how long a server or client certificate lasts, as Bison
@@ -122,11 +128,22 @@ func (t Triplet) generate(hosts []string, now time.Time) error {
 }
 
 // Renew issues again what is close to its end or does not hold, and reports
-// what it issued. A CA that is due takes the whole set with it; otherwise a due
-// server or client certificate is signed again by the existing CA.
+// what it issued. A CA that is due (or corrupt/mismatched) takes the whole set
+// with it; transient I/O or permission errors reading the CA are returned
+// without overwriting existing keys. Otherwise a due server or client
+// certificate is signed again by the existing CA.
 func (t Triplet) Renew(hosts []string, now time.Time) ([]string, error) {
 	ca, caPriv, err := t.loadCA()
-	if err != nil || due(ca, now) {
+	if err != nil {
+		if !errors.Is(err, errCAInvalid) && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("load CA: %w", err)
+		}
+		if err := t.generate(hosts, now); err != nil {
+			return nil, err
+		}
+		return []string{"ca", "server", "client"}, nil
+	}
+	if due(ca, now) {
 		if err := t.generate(hosts, now); err != nil {
 			return nil, err
 		}
@@ -143,7 +160,7 @@ func (t Triplet) Renew(hosts []string, now time.Time) ([]string, error) {
 	}
 	var renewed []string
 	for _, l := range leaves {
-		if leafHolds(l.certPath, l.keyPath, ca, now) {
+		if leafHolds(l.certPath, l.keyPath, ca, l.hosts, now) {
 			continue
 		}
 		if err := signLeaf(ca, caPriv, l.commonName, l.hosts, l.eku, l.certPath, l.keyPath, now); err != nil {
@@ -158,8 +175,11 @@ func due(c *x509.Certificate, now time.Time) bool {
 	return c.NotAfter.Sub(now) < renewWithin
 }
 
-// loadCA reads the CA certificate and the key that belongs to it.
-func (t Triplet) loadCA() (*x509.Certificate, ed25519.PrivateKey, error) {
+// loadCA reads the CA certificate and the signing key (Ed25519, ECDSA, or RSA)
+// that belongs to it. Format/parse/mismatch failures wrap errCAInvalid; OS
+// read failures (such as EACCES/EIO) are returned unwrapped so Renew does not
+// overwrite a valid custom CA on transient errors.
+func (t Triplet) loadCA() (*x509.Certificate, crypto.Signer, error) {
 	ca, err := readCert(t.CACertPath)
 	if err != nil {
 		return nil, nil, err
@@ -170,17 +190,33 @@ func (t Triplet) loadCA() (*x509.Certificate, ed25519.PrivateKey, error) {
 	}
 	block, _ := pem.Decode(keyPEM)
 	if block == nil {
-		return nil, nil, errors.New("CA key is not PEM")
+		return nil, nil, fmt.Errorf("%w: CA key is not PEM", errCAInvalid)
 	}
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	priv, err := parsePrivateKey(block.Bytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %v", errCAInvalid, err)
 	}
-	priv, ok := key.(ed25519.PrivateKey)
-	if !ok || !priv.Public().(ed25519.PublicKey).Equal(ca.PublicKey) {
-		return nil, nil, errors.New("CA key does not match the CA certificate")
+	pubEq, ok := priv.Public().(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !pubEq.Equal(ca.PublicKey) {
+		return nil, nil, fmt.Errorf("%w: CA key does not match the CA certificate", errCAInvalid)
 	}
 	return ca, priv, nil
+}
+
+func parsePrivateKey(der []byte) (crypto.Signer, error) {
+	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+		if signer, ok := key.(crypto.Signer); ok {
+			return signer, nil
+		}
+		return nil, errors.New("unsupported PKCS8 key type")
+	}
+	if key, err := x509.ParseECPrivateKey(der); err == nil {
+		return key, nil
+	}
+	if key, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return key, nil
+	}
+	return nil, errors.New("unsupported or invalid private key")
 }
 
 func readCert(path string) (*x509.Certificate, error) {
@@ -190,14 +226,18 @@ func readCert(path string) (*x509.Certificate, error) {
 	}
 	block, _ := pem.Decode(b)
 	if block == nil || block.Type != "CERTIFICATE" {
-		return nil, fmt.Errorf("%s holds no certificate", path)
+		return nil, fmt.Errorf("%w: %s holds no certificate", errCAInvalid, path)
 	}
-	return x509.ParseCertificate(block.Bytes)
+	c, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errCAInvalid, err)
+	}
+	return c, nil
 }
 
 // leafHolds reports whether a certificate and its key load, the CA signed it,
-// and it runs longer than renewWithin.
-func leafHolds(certPath, keyPath string, ca *x509.Certificate, now time.Time) bool {
+// it covers every expected SAN host, and it runs longer than renewWithin.
+func leafHolds(certPath, keyPath string, ca *x509.Certificate, hosts []string, now time.Time) bool {
 	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
 	if err != nil {
 		return false
@@ -206,12 +246,20 @@ func leafHolds(certPath, keyPath string, ca *x509.Certificate, now time.Time) bo
 	if err != nil || c.CheckSignatureFrom(ca) != nil {
 		return false
 	}
+	for _, h := range hosts {
+		if h == "" {
+			continue
+		}
+		if c.VerifyHostname(h) != nil {
+			return false
+		}
+	}
 	return !due(c, now)
 }
 
 // signLeaf issues a certificate from the CA that lasts leafValidity, but never
 // past the CA itself.
-func signLeaf(caCert *x509.Certificate, caPriv ed25519.PrivateKey, commonName string, hosts []string, eku x509.ExtKeyUsage, certPath, keyPath string, now time.Time) error {
+func signLeaf(caCert *x509.Certificate, caPriv crypto.Signer, commonName string, hosts []string, eku x509.ExtKeyUsage, certPath, keyPath string, now time.Time) error {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
@@ -278,12 +326,33 @@ func (t Triplet) LoadServerTLSConfig() (*tls.Config, error) {
 }
 
 func writePEM(path, blockType string, der []byte, mode os.FileMode) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	return pem.Encode(f, &pem.Block{Type: blockType, Bytes: der})
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		cleanup()
+		return err
+	}
+	if err := pem.Encode(tmp, &pem.Block{Type: blockType, Bytes: der}); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func randomSerial() (*big.Int, error) {
